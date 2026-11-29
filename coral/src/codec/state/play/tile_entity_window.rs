@@ -4,7 +4,12 @@ use coral_protocol::packets::play::{
 };
 use coral_server::smelting::fuel_burn_ticks;
 
-use crate::codec::{PlayerState, WindowType};
+use crate::codec::{
+    PlayerState, WindowType,
+    state::play::drag::{DragPhase, drag_paint, plan_drag},
+};
+
+const MAX_DRAG_STACK: u8 = 64;
 
 pub struct WindowOpenData {
     pub window_type_ctor: fn(u8, (i32, i32, i32)) -> WindowType,
@@ -71,16 +76,53 @@ impl TileEntityWindow for TileEntity {
     async fn click(&mut self, state: &mut PlayerState, click: &ClickWindow) -> Option<Vec<Slot>> {
         match self {
             super::TileEntity::Chest { items, .. } => {
-                fn resolve(slot: i16) -> Option<(bool, usize)> {
-                    match slot {
-                        0..=26 => Some((true, slot as usize)),
-                        27..=53 => Some((false, (slot - 27 + 9) as usize)),
-                        54..=62 => Some((false, (slot - 54) as usize)),
-                        _ => None,
-                    }
-                }
+                let resolve = chest_slot;
 
                 match click.mode {
+                    5 => {
+                        match drag_paint(
+                            click.slot,
+                            click.button,
+                            &state.cursor_item,
+                            &mut state.drag,
+                            |slot| resolve(slot).is_some(),
+                        ) {
+                            DragPhase::Rejected | DragPhase::Painting => {}
+                            DragPhase::Finished(active) => {
+                                let held = state.cursor_item.clone()?;
+                                let read = |slot: i16| {
+                                    resolve(slot).map(|(is_chest, idx)| {
+                                        if is_chest {
+                                            items[idx].clone()
+                                        } else {
+                                            state.inventory.slots[idx].clone()
+                                        }
+                                    })
+                                };
+                                let painted: Vec<(i16, Option<ItemStack>)> = active
+                                    .painted
+                                    .iter()
+                                    .filter_map(|slot| read(*slot).map(|c| (*slot, c)))
+                                    .collect();
+                                let plan = plan_drag(active.kind, &painted, &held, MAX_DRAG_STACK);
+                                for (slot, count) in plan.placements {
+                                    let Some((is_chest, idx)) = resolve(slot) else {
+                                        continue;
+                                    };
+                                    let stack = ItemStack {
+                                        count,
+                                        ..held.clone()
+                                    };
+                                    if is_chest {
+                                        items[idx] = Some(stack);
+                                    } else {
+                                        state.inventory.slots[idx] = Some(stack);
+                                    }
+                                }
+                                state.cursor_item = plan.cursor_left;
+                            }
+                        }
+                    }
                     0 => {
                         let (is_chest, idx) = resolve(click.slot)?;
                         let slot_item = if is_chest {
@@ -133,16 +175,53 @@ impl TileEntityWindow for TileEntity {
                 output,
                 ..
             } => {
-                fn resolve(slot: i16) -> Option<(u8, usize)> {
-                    match slot {
-                        0 => Some((0, 0)),                            // input
-                        1 => Some((0, 1)),                            // fueld
-                        2 => Some((0, 2)),                            // output
-                        3..=29 => Some((1, (slot - 3 + 9) as usize)), // main inv
-                        30..=38 => Some((1, (slot - 30) as usize)),   // hotbar
-                        _ => None,
+                let resolve = furnace_slot;
+
+                if click.mode == 5 {
+                    match drag_paint(
+                        click.slot,
+                        click.button,
+                        &state.cursor_item,
+                        &mut state.drag,
+                        |slot| !matches!(resolve(slot), None | Some((0, 2))),
+                    ) {
+                        DragPhase::Rejected | DragPhase::Painting => {}
+                        DragPhase::Finished(active) => {
+                            let held = state.cursor_item.clone()?;
+                            let read = |slot: i16| match resolve(slot) {
+                                Some((0, 0)) => Some(input.clone()),
+                                Some((0, 1)) => Some(fuel.clone()),
+                                Some((1, idx)) => Some(state.inventory.slots[idx].clone()),
+                                _ => None,
+                            };
+                            let painted: Vec<(i16, Option<ItemStack>)> = active
+                                .painted
+                                .iter()
+                                .filter_map(|slot| read(*slot).map(|c| (*slot, c)))
+                                .collect();
+                            let plan = plan_drag(active.kind, &painted, &held, MAX_DRAG_STACK);
+                            for (slot, count) in plan.placements {
+                                let stack = ItemStack {
+                                    count,
+                                    ..held.clone()
+                                };
+                                match resolve(slot) {
+                                    Some((0, 0)) => *input = Some(stack),
+                                    Some((0, 1)) => *fuel = Some(stack),
+                                    Some((1, idx)) => state.inventory.slots[idx] = Some(stack),
+                                    _ => {}
+                                }
+                            }
+                            state.cursor_item = plan.cursor_left;
+                        }
                     }
+                    return Some(vec![
+                        input.as_ref().map(Slot::from).unwrap_or(Slot::EMPTY),
+                        fuel.as_ref().map(Slot::from).unwrap_or(Slot::EMPTY),
+                        output.as_ref().map(Slot::from).unwrap_or(Slot::EMPTY),
+                    ]);
                 }
+
                 let (region, idx) = resolve(click.slot)?;
 
                 if click.mode == 0 {
@@ -312,6 +391,26 @@ fn take_from_output(
             )
         }
         (Some(held), taken) => (Some(held), taken),
+    }
+}
+
+fn chest_slot(slot: i16) -> Option<(bool, usize)> {
+    match slot {
+        0..=26 => Some((true, slot as usize)),
+        27..=53 => Some((false, (slot - 27 + 9) as usize)),
+        54..=62 => Some((false, (slot - 54) as usize)),
+        _ => None,
+    }
+}
+
+fn furnace_slot(slot: i16) -> Option<(u8, usize)> {
+    match slot {
+        0 => Some((0, 0)),
+        1 => Some((0, 1)),
+        2 => Some((0, 2)),
+        3..=29 => Some((1, (slot - 3 + 9) as usize)),
+        30..=38 => Some((1, (slot - 30) as usize)),
+        _ => None,
     }
 }
 

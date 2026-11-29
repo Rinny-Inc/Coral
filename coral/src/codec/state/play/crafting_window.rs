@@ -11,7 +11,10 @@ use coral_server::{
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
-use crate::codec::{Codec, PlayerState, send_packet};
+use crate::codec::{
+    Codec, PlayerState, send_packet,
+    state::play::drag::{Drag, DragPhase, drag_paint, plan_drag},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CraftLayout {
@@ -169,6 +172,7 @@ pub async fn handle_crafting_click(
         layout,
         click,
         deps,
+        &mut state.drag,
     ) else {
         return CraftClick::NotMine;
     };
@@ -189,7 +193,11 @@ pub fn apply_crafting_click(
     layout: CraftLayout,
     click: &ClickWindow,
     deps: &CraftDeps<'_>,
+    drag: &mut Option<Drag>,
 ) -> Option<Vec<ItemStack>> {
+    if click.mode == 5 {
+        return apply_crafting_drag(grid, inventory, cursor, layout, click, drag);
+    }
     let target = layout.resolve(click.slot)?;
 
     if layout == CraftLayout::Player && !matches!(target, CraftSlot::Output | CraftSlot::Grid(_)) {
@@ -278,6 +286,53 @@ pub fn apply_crafting_click(
     }
 
     Some(overflow)
+}
+
+fn apply_crafting_drag(
+    grid: &mut CraftingGrid,
+    inventory: &mut Inventory,
+    cursor: &mut Option<ItemStack>,
+    layout: CraftLayout,
+    click: &ClickWindow,
+    drag: &mut Option<Drag>,
+) -> Option<Vec<ItemStack>> {
+    let accepts = |slot: i16| {
+        matches!(
+            layout.resolve(slot),
+            Some(CraftSlot::Grid(_)) | Some(CraftSlot::Inventory(_))
+        )
+    };
+
+    match drag_paint(click.slot, click.button, cursor, drag, accepts) {
+        DragPhase::Rejected | DragPhase::Painting => Some(Vec::new()),
+        DragPhase::Finished(active) => {
+            let held = cursor.clone()?;
+            let read = |slot: i16| match layout.resolve(slot) {
+                Some(CraftSlot::Grid(cell)) => Some(grid.get(cell).cloned()),
+                Some(CraftSlot::Inventory(idx)) => Some(inventory.slots[idx].clone()),
+                _ => None,
+            };
+            let painted: Vec<(i16, Option<ItemStack>)> = active
+                .painted
+                .iter()
+                .filter_map(|slot| read(*slot).map(|c| (*slot, c)))
+                .collect();
+            let plan = plan_drag(active.kind, &painted, &held, 64);
+            for (slot, count) in plan.placements {
+                let stack = ItemStack {
+                    count,
+                    ..held.clone()
+                };
+                match layout.resolve(slot) {
+                    Some(CraftSlot::Grid(cell)) => grid.set(cell, Some(stack)),
+                    Some(CraftSlot::Inventory(idx)) => inventory.slots[idx] = Some(stack),
+                    _ => {}
+                }
+            }
+            *cursor = plan.cursor_left;
+            Some(Vec::new())
+        }
+    }
 }
 
 fn quick_move_within_inventory(inventory: &mut Inventory, index: usize) {
@@ -679,6 +734,7 @@ mod apply_tests {
         grid: CraftingGrid,
         inventory: Inventory,
         cursor: Option<ItemStack>,
+        drag: Option<Drag>,
     }
 
     impl World {
@@ -687,6 +743,7 @@ mod apply_tests {
                 grid: CraftingGrid::player(),
                 inventory: Inventory::new(),
                 cursor: None,
+                drag: None,
             }
         }
 
@@ -695,6 +752,7 @@ mod apply_tests {
                 grid: CraftingGrid::bench(),
                 inventory: Inventory::new(),
                 cursor: None,
+                drag: None,
             }
         }
 
@@ -711,7 +769,22 @@ mod apply_tests {
                 layout,
                 click,
                 &harness.deps(),
+                &mut self.drag,
             )
+        }
+
+        fn sweep(&mut self, harness: &Harness, layout: CraftLayout, steps: &[(i16, u8)]) {
+            for (slot, button) in steps {
+                let click = ClickWindow {
+                    window_id: 0,
+                    slot: *slot,
+                    button: *button,
+                    action_number: 1,
+                    mode: 5,
+                    clicked_item_id: -1,
+                };
+                self.apply(harness, layout, &click);
+            }
         }
 
         fn total_of(&self, item_id: i16) -> u32 {
@@ -992,5 +1065,83 @@ mod apply_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_sweep_across_the_bench_grid_spreads_the_stack() {
+        let harness = Harness::new();
+        let mut world = World::bench();
+        world.cursor = Some(stack(COBBLESTONE, 9));
+
+        world.sweep(
+            &harness,
+            CraftLayout::Bench,
+            &[(-999, 0), (1, 1), (2, 1), (3, 1), (-999, 2)],
+        );
+
+        for cell in 0..3 {
+            assert_eq!(
+                world.grid.get(cell).map(|s| s.count),
+                Some(3),
+                "cell {cell} should hold a third of the stack"
+            );
+        }
+        assert!(world.cursor.is_none(), "the whole stack should be placed");
+    }
+
+    #[test]
+    fn a_sweep_does_not_drop_items_into_the_result_slot() {
+        let harness = Harness::new();
+        let mut world = World::bench();
+        world.cursor = Some(stack(COBBLESTONE, 8));
+
+        world.sweep(
+            &harness,
+            CraftLayout::Bench,
+            &[(-999, 0), (0, 1), (1, 1), (2, 1), (-999, 2)],
+        );
+
+        assert_eq!(world.grid.get(0).map(|s| s.count), Some(4));
+        assert_eq!(world.grid.get(1).map(|s| s.count), Some(4));
+        assert!(world.cursor.is_none());
+    }
+
+    #[test]
+    fn a_sweep_can_span_the_grid_and_the_inventory() {
+        let harness = Harness::new();
+        let mut world = World::bench();
+        world.cursor = Some(stack(COBBLESTONE, 4));
+
+        world.sweep(
+            &harness,
+            CraftLayout::Bench,
+            &[(-999, 0), (1, 1), (37, 1), (38, 1), (-999, 2)],
+        );
+
+        assert_eq!(world.grid.get(0).map(|s| s.count), Some(1));
+        assert_eq!(world.inventory.slots[0].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(world.inventory.slots[1].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(
+            world.total_of(COBBLESTONE),
+            4,
+            "nothing should be minted or lost"
+        );
+    }
+
+    #[test]
+    fn a_sweep_in_the_player_window_reaches_its_two_by_two() {
+        let harness = Harness::new();
+        let mut world = World::player();
+        world.cursor = Some(stack(COBBLESTONE, 4));
+
+        world.sweep(
+            &harness,
+            CraftLayout::Player,
+            &[(-999, 0), (1, 1), (2, 1), (-999, 2)],
+        );
+
+        assert_eq!(world.grid.get(0).map(|s| s.count), Some(2));
+        assert_eq!(world.grid.get(1).map(|s| s.count), Some(2));
+        assert_eq!(world.total_of(COBBLESTONE), 4);
     }
 }

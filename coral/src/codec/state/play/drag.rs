@@ -76,6 +76,62 @@ fn same_item(a: &ItemStack, b: &ItemStack) -> bool {
     a.item_id == b.item_id && a.metadata == b.metadata && a.durability == b.durability
 }
 
+/// Where a paint-drag has got to after one mode-5 packet
+pub enum DragPhase {
+    Rejected,
+    Painting,
+    Finished(Drag),
+}
+
+pub fn drag_paint<A>(
+    click_slot: i16,
+    button: u8,
+    cursor: &Option<ItemStack>,
+    drag: &mut Option<Drag>,
+    accepts: A,
+) -> DragPhase
+where
+    A: Fn(i16) -> bool,
+{
+    let Some(step) = classify(button) else {
+        *drag = None;
+        return DragPhase::Rejected;
+    };
+
+    match step {
+        DragStep::Start(kind) => {
+            if cursor.is_none() {
+                *drag = None;
+                return DragPhase::Rejected;
+            }
+            *drag = Some(Drag::new(kind));
+            DragPhase::Painting
+        }
+        DragStep::Add(kind) => {
+            let Some(active) = drag.as_mut() else {
+                return DragPhase::Rejected;
+            };
+            if active.kind != kind {
+                *drag = None;
+                return DragPhase::Rejected;
+            }
+            if accepts(click_slot) {
+                active.paint(click_slot);
+            }
+            DragPhase::Painting
+        }
+        DragStep::End(kind) => {
+            let Some(active) = drag.take() else {
+                return DragPhase::Rejected;
+            };
+            if active.kind != kind || cursor.is_none() {
+                return DragPhase::Rejected;
+            }
+            DragPhase::Finished(active)
+        }
+    }
+}
+
 /// Work out where a finished drag puts things
 pub fn plan_drag(
     kind: DragKind,
@@ -348,5 +404,140 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+
+    fn stack(count: u8) -> ItemStack {
+        ItemStack {
+            item_id: 4,
+            count,
+            metadata: 0,
+            durability: 0,
+            nbt: None,
+        }
+    }
+
+    fn anything(_slot: i16) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_drag_needs_something_on_the_cursor() {
+        let mut drag = None;
+        assert!(matches!(
+            drag_paint(-999, 0, &None, &mut drag, anything),
+            DragPhase::Rejected
+        ));
+        assert!(drag.is_none());
+    }
+
+    #[test]
+    fn a_sweep_collects_the_slots_it_crosses() {
+        let cursor = Some(stack(9));
+        let mut drag = None;
+        assert!(matches!(
+            drag_paint(-999, 0, &cursor, &mut drag, anything),
+            DragPhase::Painting
+        ));
+        for slot in [9, 10, 11] {
+            assert!(matches!(
+                drag_paint(slot, 1, &cursor, &mut drag, anything),
+                DragPhase::Painting
+            ));
+        }
+        let DragPhase::Finished(active) = drag_paint(-999, 2, &cursor, &mut drag, anything) else {
+            panic!("the sweep should have finished");
+        };
+        assert_eq!(active.painted, vec![9, 10, 11]);
+        assert_eq!(active.kind, DragKind::Left);
+        assert!(drag.is_none(), "the drag should be taken, not left armed");
+    }
+
+    #[test]
+    fn a_slot_crossed_twice_is_only_counted_once() {
+        let cursor = Some(stack(9));
+        let mut drag = None;
+        drag_paint(-999, 0, &cursor, &mut drag, anything);
+        for slot in [9, 9, 10, 9] {
+            drag_paint(slot, 1, &cursor, &mut drag, anything);
+        }
+        let DragPhase::Finished(active) = drag_paint(-999, 2, &cursor, &mut drag, anything) else {
+            panic!("should finish");
+        };
+        assert_eq!(active.painted, vec![9, 10]);
+    }
+
+    #[test]
+    fn a_refusing_slot_is_passed_over() {
+        let cursor = Some(stack(9));
+        let mut drag = None;
+        let no_slot_two = |slot: i16| slot != 2;
+        drag_paint(-999, 0, &cursor, &mut drag, no_slot_two);
+        for slot in [0, 1, 2] {
+            drag_paint(slot, 1, &cursor, &mut drag, no_slot_two);
+        }
+        let DragPhase::Finished(active) = drag_paint(-999, 2, &cursor, &mut drag, no_slot_two)
+        else {
+            panic!("should finish");
+        };
+        assert_eq!(active.painted, vec![0, 1]);
+    }
+
+    #[test]
+    fn a_button_that_changes_its_mind_aborts_the_drag() {
+        let cursor = Some(stack(9));
+        let mut drag = None;
+        drag_paint(-999, 0, &cursor, &mut drag, anything); // left start
+        assert!(matches!(
+            drag_paint(9, 5, &cursor, &mut drag, anything), // right add
+            DragPhase::Rejected
+        ));
+        assert!(drag.is_none());
+    }
+
+    #[test]
+    fn an_end_with_no_drag_in_flight_does_nothing() {
+        let cursor = Some(stack(9));
+        let mut drag = None;
+        assert!(matches!(
+            drag_paint(-999, 2, &cursor, &mut drag, anything),
+            DragPhase::Rejected
+        ));
+    }
+
+    #[test]
+    fn losing_the_cursor_mid_sweep_abandons_the_drag() {
+        let cursor = Some(stack(9));
+        let mut drag = None;
+        drag_paint(-999, 0, &cursor, &mut drag, anything);
+        drag_paint(9, 1, &cursor, &mut drag, anything);
+        assert!(matches!(
+            drag_paint(-999, 2, &None, &mut drag, anything),
+            DragPhase::Rejected
+        ));
+    }
+
+    #[test]
+    fn a_right_drag_lays_down_one_each() {
+        let cursor = stack(9);
+        let mut drag = None;
+        let held = Some(cursor.clone());
+        drag_paint(-999, 4, &held, &mut drag, anything);
+        for slot in [9, 10, 11] {
+            drag_paint(slot, 5, &held, &mut drag, anything);
+        }
+        let DragPhase::Finished(active) = drag_paint(-999, 6, &held, &mut drag, anything) else {
+            panic!("should finish");
+        };
+        assert_eq!(active.kind, DragKind::Right);
+        let painted: Vec<(i16, Option<ItemStack>)> =
+            active.painted.iter().map(|s| (*s, None)).collect();
+        let plan = plan_drag(active.kind, &painted, &cursor, 64);
+        assert_eq!(plan.placements, vec![(9, 1), (10, 1), (11, 1)]);
+        assert_eq!(plan.cursor_left.map(|c| c.count), Some(6));
     }
 }

@@ -103,12 +103,6 @@ pub(in crate::codec::state::play) async fn click_window(
         }
     }
 
-    if click.mode == 5 && state.open_window.is_some() {
-        state.drag = None;
-        state.send_full_inventory(framed).await;
-        return Flow::Continue;
-    }
-
     let mut dropped = Vec::new();
     let outcome = inventory_click::apply_click(
         &mut state.inventory.slots,
