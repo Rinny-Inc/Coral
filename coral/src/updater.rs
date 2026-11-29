@@ -84,7 +84,6 @@ impl Channel {
     fn from_config(c: UpdateChannel) -> Option<Self> {
         match c {
             UpdateChannel::Auto => None,
-            UpdateChannel::Alpha => Some(Self::Alpha),
             UpdateChannel::Beta => Some(Self::Beta),
             UpdateChannel::Rc => Some(Self::Rc),
             UpdateChannel::Stable => Some(Self::Stable),

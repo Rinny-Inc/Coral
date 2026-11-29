@@ -286,7 +286,7 @@ forced = false
 
 [updater]
 enabled = true
-# auto = follow this build's channel; or stable | rc | beta | alpha
+# auto = follow this build's channel; or stable | rc | beta
 channel = "auto"
 # notify | download
 mode = "download"

@@ -8,7 +8,6 @@ pub enum UpdateChannel {
     Stable,
     Rc,
     Beta,
-    Alpha,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default)]
