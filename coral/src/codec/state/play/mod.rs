@@ -191,6 +191,7 @@ pub async fn play(
     let mut meta_rx = channels.meta_tx.subscribe();
     let mut dmg_rx = channels.dmg_tx.subscribe();
     let mut item_rx = channels.item_tx.subscribe();
+    let mut item_rest_rx = channels.item_rest_tx.subscribe();
     let mut despawn_rx = channels.despawn_tx.subscribe();
     let mut pickup_rx = channels.pickup_tx.subscribe();
     let mut time_rx = channels.time_tx.subscribe();
@@ -921,6 +922,17 @@ pub async fn play(
                     state.velocity = (vx, vy, vz);
                     state.last_position_tick = Instant::now();
                     player_registry.update_velocity(&uuid, state.velocity).await;
+                }
+            }
+            Ok((eid, x, y, z)) = item_rest_rx.recv() => {
+                let (my_x, _, my_z) = state.last_position;
+                if entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
+                    send_packet(framed, EntityTeleport {
+                        entity_id: eid,
+                        x, y, z,
+                        yaw: 0.0, pitch: 0.0,
+                        on_ground: true,
+                    }).await;
                 }
             }
             Ok((eid, x, y, z, item_id, count, metadata, vx, vy, vz)) = item_rx.recv() => {

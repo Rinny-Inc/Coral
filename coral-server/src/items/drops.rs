@@ -131,6 +131,31 @@ impl DroppedItems {
         Some(info)
     }
 
+    pub fn contains(&self, eid: i32) -> bool {
+        self.by_eid.contains_key(&eid)
+    }
+
+    pub fn set_position(&mut self, eid: i32, x: f64, y: f64, z: f64) {
+        let Some(info) = self.by_eid.get_mut(&eid) else {
+            return;
+        };
+        let was = chunk_of(info.1, info.3);
+        info.1 = x;
+        info.2 = y;
+        info.3 = z;
+        let now = chunk_of(x, z);
+        if was == now {
+            return;
+        }
+        if let Some(here) = self.by_chunk.get_mut(&was) {
+            here.retain(|other| *other != eid);
+            if here.is_empty() {
+                self.by_chunk.remove(&was);
+            }
+        }
+        self.by_chunk.entry(now).or_default().push(eid);
+    }
+
     pub fn set_count(&mut self, eid: i32, count: u8) {
         if let Some(info) = self.by_eid.get_mut(&eid) {
             info.5 = count;
@@ -354,5 +379,62 @@ mod pickup_reach_tests {
 
         let found: Vec<i32> = items.candidates_near(0.1, 8.0, 2.0).map(|i| i.0).collect();
         assert_eq!(found, vec![1], "missed an item just over the chunk line");
+    }
+}
+
+#[cfg(test)]
+mod set_position_tests {
+    use super::*;
+
+    fn store() -> DroppedItems {
+        let mut items = DroppedItems::new();
+        items.insert((7, 0.5, 64.0, 0.5, 4, 1, 0));
+        items
+    }
+
+    fn near(items: &DroppedItems, x: f64, z: f64) -> Vec<i32> {
+        items.candidates_near(x, z, 2.0).map(|i| i.0).collect()
+    }
+
+    #[test]
+    fn moving_an_item_updates_what_is_found_near_it() {
+        let mut items = store();
+        items.set_position(7, 0.5, 70.0, 0.5);
+        assert_eq!(items.remove(7).map(|i| i.2), Some(70.0));
+    }
+
+    #[test]
+    fn moving_across_a_chunk_boundary_reindexes() {
+        let mut items = store();
+        assert_eq!(near(&items, 0.5, 0.5), vec![7]);
+
+        items.set_position(7, 40.5, 64.0, 40.5);
+        assert_eq!(
+            near(&items, 40.5, 40.5),
+            vec![7],
+            "not found at its new home"
+        );
+        assert!(
+            near(&items, 0.5, 0.5).is_empty(),
+            "still found where it used to be"
+        );
+    }
+
+    #[test]
+    fn moving_within_a_chunk_keeps_one_index_entry() {
+        let mut items = store();
+        items.set_position(7, 1.5, 64.0, 1.5);
+        assert_eq!(
+            near(&items, 1.5, 1.5),
+            vec![7],
+            "should appear exactly once"
+        );
+    }
+
+    #[test]
+    fn moving_an_item_that_is_gone_is_harmless() {
+        let mut items = store();
+        items.set_position(999, 1.0, 1.0, 1.0);
+        assert_eq!(items.len(), 1);
     }
 }

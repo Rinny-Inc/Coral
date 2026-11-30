@@ -16,6 +16,7 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     bounding_box::EntityBounds,
+    entity_sync::{Encoded, encode, needs_sync},
     entity_tracker::{EntityTracker, TrackedEntity},
     experience::XpOrb,
     explosion::{
@@ -27,7 +28,10 @@ use coral_server::{
         can_fall_through, chained_fuse, should_start_falling, spawn_object_data, spawn_object_type,
         step as falling_step, tnt_launch_velocity,
     },
-    items::drops::{DroppedItems, block_drop},
+    items::{
+        drops::{DroppedItems, block_drop},
+        physics::{ItemMotion, step as item_step},
+    },
     mob::{MobRegistry, ai::tick_mob, kill},
     player::registry::{PlayerRegistry, next_entity_id},
     projectile::{self, Projectile, ProjectileKind},
@@ -382,6 +386,7 @@ pub fn spawn_projectile_task(
 ) {
     tokio::spawn(async move {
         let mut interval = interval(Duration::from_ticks(1));
+        let mut last_sent: HashMap<i32, Encoded> = HashMap::new();
         loop {
             interval.tick().await;
 
@@ -512,11 +517,17 @@ pub fn spawn_projectile_task(
                         continue;
                     }
 
-                    let (yaw, pitch) = projectile::rotation(proj.vx, proj.vy, proj.vz);
-                    moves.push((proj.entity_id, proj.x, proj.y, proj.z, yaw, pitch));
+                    let current = encode(proj.x, proj.y, proj.z);
+                    let previous = *last_sent.entry(proj.entity_id).or_insert(current);
+                    if needs_sync(proj.ticks_alive, proj.kind.sync_ticks(), previous, current) {
+                        last_sent.insert(proj.entity_id, current);
+                        let (yaw, pitch) = projectile::rotation(proj.vx, proj.vy, proj.vz);
+                        moves.push((proj.entity_id, proj.x, proj.y, proj.z, yaw, pitch));
+                    }
                 }
 
                 list.retain(|p| !to_remove.contains(&p.entity_id));
+                last_sent.retain(|eid, _| !to_remove.contains(eid));
                 (to_remove, moves, splash_effects)
             };
 
@@ -1233,6 +1244,86 @@ pub fn spawn_mob_task(
             }
             for attack in attacks {
                 channels.mob_attack_tx.send(attack).ok();
+            }
+        }
+    });
+}
+
+pub fn spawn_item_physics_task(
+    world: Arc<World>,
+    item_positions: Arc<RwLock<DroppedItems>>,
+    block_registry: Arc<BlockRegistry>,
+    channels: Channels,
+) {
+    tokio::spawn(async move {
+        let mut drops = channels.item_tx.subscribe();
+        let mut interval = interval(Duration::from_ticks(1));
+        let mut moving: HashMap<i32, ItemMotion> = HashMap::new();
+
+        loop {
+            tokio::select! {
+                Ok((eid, x, y, z, _, _, _, vx, vy, vz)) = drops.recv() => {
+                    moving.insert(eid, ItemMotion::new(x, y, z, vx, vy, vz));
+                }
+                _ = interval.tick() => {
+                    if moving.is_empty() {
+                        continue;
+                    }
+                    let live: Vec<i32> = {
+                        let items = item_positions.read().await;
+                        moving.keys().copied().filter(|eid| items.contains(*eid)).collect()
+                    };
+                    moving.retain(|eid, _| live.contains(eid));
+
+                    let mut solid: HashMap<(i32, i32, i32), bool> = HashMap::new();
+                    for item in moving.values() {
+                        for dx in -1..=1 {
+                            for dy in -2..=2 {
+                                for dz in -1..=1 {
+                                    let key = (
+                                        item.x.floor() as i32 + dx,
+                                        item.y.floor() as i32 + dy,
+                                        item.z.floor() as i32 + dz,
+                                    );
+                                    if solid.contains_key(&key) || !(0..=255).contains(&key.1) {
+                                        continue;
+                                    }
+                                    let block = world.get(key.0, key.1 as u8, key.2).await;
+                                    solid.insert(key, block_registry.is_solid(block.id));
+                                }
+                            }
+                        }
+                    }
+                    let mut moves = Vec::new();
+                    let mut settled = Vec::new();
+                    for (eid, item) in moving.iter_mut() {
+                        let next = item_step(item, |x, y, z| {
+                            if y < 0 {
+                                return true;
+                            }
+                            solid.get(&(x, y, z)).copied().unwrap_or(false)
+                        });
+                        let unchanged = next.x == item.x && next.y == item.y && next.z == item.z;
+                        *item = next;
+                        if !unchanged {
+                            moves.push((*eid, item.x, item.y, item.z));
+                        }
+                        if item.at_rest() {
+                            settled.push(*eid);
+                        }
+                    }
+                    {
+                        let mut items = item_positions.write().await;
+                        for (eid, x, y, z) in &moves {
+                            items.set_position(*eid, *x, *y, *z);
+                        }
+                    }
+                    for eid in settled {
+                        if let Some(item) = moving.remove(&eid) {
+                            channels.item_rest_tx.send((eid, item.x, item.y, item.z)).ok();
+                        }
+                    }
+                }
             }
         }
     });

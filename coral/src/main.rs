@@ -220,6 +220,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tasks::spawn_weather_task(ctx.channels.weather_tx.clone());
     }
 
+    tasks::spawn_item_physics_task(
+        ctx.world.clone(),
+        ctx.item_positions.clone(),
+        ctx.block_registry.clone(),
+        ctx.channels.clone(),
+    );
     tasks::spawn_item_despawn_task(
         ctx.channels.despawn_tx.clone(),
         config.world.item_despawn_seconds,

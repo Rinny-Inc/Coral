@@ -5,6 +5,7 @@ pub mod crafting;
 pub mod data_watcher;
 pub mod effects;
 pub mod enchantment;
+pub mod entity_sync;
 pub mod entity_tracker;
 pub mod experience;
 pub mod explosion;

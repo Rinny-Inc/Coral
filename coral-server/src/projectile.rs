@@ -1,3 +1,5 @@
+use crate::entity_sync::{ARROW_SYNC_TICKS, FISHING_HOOK_SYNC_TICKS, SPLASH_POTION_SYNC_TICKS};
+
 #[derive(Debug, Clone)]
 pub struct Projectile {
     pub entity_id: i32,
@@ -25,6 +27,14 @@ impl ProjectileKind {
             Self::Arrow => 60,
             Self::FishingHook => 90,
             Self::SplashPotion(_) => 73,
+        }
+    }
+
+    pub fn sync_ticks(&self) -> u32 {
+        match self {
+            Self::Arrow => ARROW_SYNC_TICKS,
+            Self::FishingHook => FISHING_HOOK_SYNC_TICKS,
+            Self::SplashPotion(_) => SPLASH_POTION_SYNC_TICKS,
         }
     }
 

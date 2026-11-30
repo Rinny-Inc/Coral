@@ -149,7 +149,6 @@ mod tests {
     fn sneaking_lowers_the_measuring_point() {
         assert!(EntityBounds::player(true).height < EntityBounds::player(false).height);
 
-        let feet = standing_at(0.5, 64.0, 0.5);
         let standing = dist_sq_to_block(
             (0.5, 64.0 + EntityBounds::player(false).height, 0.5),
             5,
@@ -163,7 +162,6 @@ mod tests {
             0,
         );
         assert!(sneaking < standing, "{sneaking} should be under {standing}");
-        let _ = feet;
     }
 
     #[test]

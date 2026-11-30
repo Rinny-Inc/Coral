@@ -2,6 +2,7 @@ pub mod armor;
 pub mod drop_physics;
 pub mod drops;
 pub mod food;
+pub mod physics;
 pub mod potions;
 pub mod registry;
 pub mod swords;
