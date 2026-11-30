@@ -75,7 +75,6 @@ pub fn plan_restart(command: &RestartCommand) -> RestartPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Channel {
-    Alpha,
     Beta,
     Rc,
     Stable,
@@ -93,7 +92,6 @@ impl Channel {
 impl fmt::Display for Channel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Channel::Alpha => "alpha",
             Channel::Beta => "beta",
             Channel::Rc => "rc",
             Channel::Stable => "stable",
@@ -132,13 +130,9 @@ impl Version {
             None => None,
             Some(p) => {
                 let p = p.to_ascii_lowercase();
-                let (channel, rest) = [
-                    ("alpha", Channel::Alpha),
-                    ("beta", Channel::Beta),
-                    ("rc", Channel::Rc),
-                ]
-                .into_iter()
-                .find_map(|(name, ch)| p.strip_prefix(name).map(|r| (ch, r.to_string())))?;
+                let (channel, rest) = [("beta", Channel::Beta), ("rc", Channel::Rc)]
+                    .into_iter()
+                    .find_map(|(name, ch)| p.strip_prefix(name).map(|r| (ch, r.to_string())))?;
                 let rest = rest.trim_start_matches(['.', '-']);
                 let n = if rest.is_empty() {
                     0
@@ -603,8 +597,8 @@ mod tests {
 
     #[test]
     fn parses_existing_tags() {
-        assert_eq!(v("v0.1.2-alpha").pre, Some((Channel::Alpha, 0)));
-        assert_eq!(v("v.0.1.0-alpha"), v("v0.1.0-alpha"));
+        assert!(Version::parse("v0.2.0-alpha").is_none());
+        assert_eq!(v("v.0.1.0-beta"), v("v0.1.0-beta"));
         assert_eq!(v("v0.2.0-rc1").pre, Some((Channel::Rc, 1)));
         assert_eq!(v("v0.2.0-beta.3").pre, Some((Channel::Beta, 3)));
         assert_eq!(v("v1.0.0").channel(), Channel::Stable);
@@ -615,49 +609,46 @@ mod tests {
 
     #[test]
     fn ordering() {
-        assert!(v("v0.1.2-alpha") > v("v0.1.1-alpha"));
-        assert!(v("v0.2.0-alpha") < v("v0.2.0-beta"));
+        assert!(v("v0.1.2-beta") > v("v0.1.1-beta"));
         assert!(v("v0.2.0-beta") < v("v0.2.0-rc1"));
         assert!(v("v0.2.0-rc1") < v("v0.2.0-rc2"));
         assert!(v("v0.2.0-rc2") < v("v0.2.0"));
-        assert!(v("v0.2.0") < v("v0.2.1-alpha"));
+        assert!(v("v0.2.0") < v("v0.2.1-beta"));
         assert_eq!(v("v0.2.0-rc").to_string(), "v0.2.0-rc");
     }
 
     #[test]
     fn channel_selection() {
         let rs = [
-            rel("v.0.1.0-alpha"),
-            rel("v0.1.1-alpha"),
+            rel("v.0.1.0-beta"),
+            rel("v0.1.1-beta"),
             rel("v0.1.2-alpha"),
             rel("v0.2.0-beta"),
             rel("v0.2.0"),
-            rel("v0.3.0-alpha"),
+            rel("v0.3.0-beta"),
+            rel("v0.4.0-alpha"),
             rel("garbage"),
         ];
         let pick = |cur: &str, ch| select(&rs, &v(cur), ch).map(|(_, v)| v.to_string());
 
         assert_eq!(
-            pick("v0.1.1-alpha", Channel::Alpha).as_deref(),
-            Some("v0.3.0-alpha")
+            pick("v0.1.1-beta", Channel::Beta).as_deref(),
+            Some("v0.3.0-beta")
         );
+        assert_eq!(pick("v0.1.1-beta", Channel::Rc).as_deref(), Some("v0.2.0"));
         assert_eq!(
-            pick("v0.1.1-alpha", Channel::Beta).as_deref(),
-            Some("v0.2.0")
-        );
-        assert_eq!(
-            pick("v0.1.1-alpha", Channel::Stable).as_deref(),
+            pick("v0.1.1-beta", Channel::Stable).as_deref(),
             Some("v0.2.0")
         );
         assert_eq!(pick("v0.2.0", Channel::Stable), None);
-        assert_eq!(pick("v0.3.0-alpha", Channel::Alpha), None);
+        assert_eq!(pick("v0.3.0-beta", Channel::Beta), None);
     }
 
     #[test]
     fn drafts_are_ignored() {
         let mut r = rel("v9.9.9");
         r.draft = true;
-        assert!(select(&[r], &v("v0.1.0"), Channel::Alpha).is_none());
+        assert!(select(&[r], &v("v0.1.0"), Channel::Beta).is_none());
     }
 
     #[test]
