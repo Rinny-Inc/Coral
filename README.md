@@ -88,6 +88,8 @@ On the first boot, Coral will generate a `config.toml` config file in the root d
 
 ```toml
 [server]
+# use '&' to apply color codes
+# example: "&3Cool Server"
 motd = "Coral Rust Minecraft Server\nTest Server"
 port = 25565
 max_players = 20
@@ -105,6 +107,8 @@ format = "<{username}> {message}"
 
 [world]
 world_name = "world"
+# Available generator: flat | void
+generator = "flat"
 difficulty = 0
 item_despawn_seconds = 300
 disable_weather = false

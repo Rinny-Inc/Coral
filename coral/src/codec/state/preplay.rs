@@ -9,6 +9,7 @@ use coral_protocol::{
     packets::{
         handshake::{EnumProtocol, PacketHandshake},
         login::{EncryptionRequest, EncryptionResponse, LoginStart},
+        play::chat::builder::ChatColor,
         status::{Ping, Pong, Request, Response},
     },
 };
@@ -167,7 +168,7 @@ pub async fn pre_play(
                                         send_packet(
                                             framed,
                                             Response::new(
-                                                &config.server.motd,
+                                                &ChatColor::translate_alternate_color_codes('&', &config.server.motd),
                                                 player_registry.get_online_count().await,
                                                 config.server.max_players,
                                                 server_protocol,
