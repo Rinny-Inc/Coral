@@ -238,6 +238,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.projectiles.clone(),
         ctx.world.clone(),
         ctx.player_registry.clone(),
+        ctx.entity_tracker.clone(),
+        ctx.item_spawn_times.clone(),
+        ctx.item_positions.clone(),
+        config.tracking.experience_orb,
         ctx.channels.clone(),
     );
 

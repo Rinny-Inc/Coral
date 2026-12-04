@@ -16,12 +16,18 @@ use coral_server::{
     crafting::RecipeRegistry,
     falling::TNT_FUSE_TICKS,
     items::ItemRegistry,
-    player::registry::{PlayerRegistry, next_entity_id},
-    projectile::{Projectile, ProjectileKind, launch_velocity},
+    player::{
+        Player,
+        registry::{PlayerRegistry, next_entity_id},
+    },
+    projectile::{
+        Projectile, ProjectileKind, firework_flight_stages, firework_lifetime, launch_velocity,
+        throw_origin, throw_velocity,
+    },
     tile_entities::TileEntityStore,
 };
 use coral_types::{
-    GameMode,
+    GameMode, SPLASH_POTION_BIT,
     ids::{blocks, items},
 };
 use coral_world::{
@@ -31,6 +37,7 @@ use coral_world::{
     },
     world::World,
 };
+use rand::RngExt;
 use tokio::{net::TcpStream, sync::RwLock};
 use tokio_util::codec::Framed;
 
@@ -45,8 +52,88 @@ use crate::{
 
 const RAY_MAX_BLOCKS: usize = 6;
 
+async fn throw_projectile(
+    state: &PlayerState,
+    thrower: &Player,
+    kind: ProjectileKind,
+    projectiles: &Arc<RwLock<Vec<Projectile>>>,
+    channels: &Channels,
+) -> i32 {
+    let (_, eye_y, _) = thrower.get_head_position();
+    let (x, y, z) = throw_origin(thrower.x, eye_y, thrower.z, thrower.yaw);
+    let spread = {
+        let mut rng = rand::rng();
+        (
+            rng.random::<f64>() * 2.0 - 1.0,
+            rng.random::<f64>() * 2.0 - 1.0,
+            rng.random::<f64>() * 2.0 - 1.0,
+        )
+    };
+    let (vx, vy, vz) = throw_velocity(
+        thrower.yaw,
+        thrower.pitch,
+        kind.throw_speed(),
+        kind.throw_pitch_offset(),
+        spread,
+    );
+    let eid = spawn_projectile(state, kind, (x, y, z), (vx, vy, vz), projectiles, channels).await;
+    channels
+        .sound_tx
+        .send(("random.bow", thrower.x, thrower.y, thrower.z, 0.5, 25))
+        .ok();
+    channels
+        .anim_tx
+        .send((state.entity_id, EntityAnimationType::SwingArm))
+        .ok();
+
+    eid
+}
+
+async fn spawn_projectile(
+    state: &PlayerState,
+    kind: ProjectileKind,
+    (x, y, z): (f64, f64, f64),
+    (vx, vy, vz): (f64, f64, f64),
+    projectiles: &Arc<RwLock<Vec<Projectile>>>,
+    channels: &Channels,
+) -> i32 {
+    let eid = next_entity_id();
+    let proj = Projectile {
+        entity_id: eid,
+        owner_entity_id: state.entity_id,
+        kind: kind.clone(),
+        x,
+        y,
+        z,
+        vx,
+        vy,
+        vz,
+        ticks_alive: 0,
+        left_owner: false,
+        ticks_in_ground: None,
+    };
+    projectiles.write().await.push(proj.clone());
+    channels
+        .projectile_spawn_tx
+        .send((
+            eid,
+            state.entity_id,
+            kind,
+            proj.x,
+            proj.y,
+            proj.z,
+            proj.vx,
+            proj.vy,
+            proj.vz,
+        ))
+        .ok();
+
+    eid
+}
+
 /// Return true if the itme interaction went well
 pub async fn try_with_item(
+    framed: &mut Framed<TcpStream, Codec>,
     state: &mut PlayerState,
     item_registry: &Arc<ItemRegistry>,
     player_registry: &Arc<PlayerRegistry>,
@@ -67,6 +154,21 @@ pub async fn try_with_item(
     match state.held_item.id() {
         items::BOW => {
             state.bow_charging = Some(Instant::now());
+            true
+        }
+        items::SNOWBALL | items::EGG | items::ENDER_PEARL | items::EXPERIENCE_BOTTLE => {
+            let Some(kind) = ProjectileKind::from_thrown_item(state.held_item.id(), 0) else {
+                return false;
+            };
+            let Some(p) = player_registry.get(&state.uuid).await else {
+                return false;
+            };
+            throw_projectile(state, &p, kind, projectiles, channels).await;
+            if state.gamemode == GameMode::Survival {
+                state
+                    .consume_held_one(framed, player_registry, item_registry, channels)
+                    .await;
+            }
             true
         }
         items::FISHING_ROD => {
@@ -92,6 +194,7 @@ pub async fn try_with_item(
                     vz,
                     ticks_alive: 0,
                     left_owner: false,
+                    ticks_in_ground: None,
                 };
                 projectiles.write().await.push(proj.clone());
                 channels
@@ -122,9 +225,8 @@ pub async fn try_with_item(
                 .as_ref()
                 .map(|s| s.metadata)
                 .unwrap_or(0);
-            let is_splash = (meta & 0x4000) != 0;
-
-            if !is_splash {
+            // Drinkable
+            if meta & SPLASH_POTION_BIT == 0 {
                 if state.eating.is_none() {
                     state.eating = Some(Instant::now());
                     channels
@@ -134,7 +236,24 @@ pub async fn try_with_item(
                 }
                 return true;
             }
-            false
+            // Splash
+            let Some(p) = player_registry.get(&state.uuid).await else {
+                return false;
+            };
+            throw_projectile(
+                state,
+                &p,
+                ProjectileKind::SplashPotion(meta),
+                projectiles,
+                channels,
+            )
+            .await;
+            if state.gamemode == GameMode::Survival {
+                state
+                    .consume_held_one(framed, player_registry, item_registry, channels)
+                    .await;
+            }
+            true
         }
         _ => false,
     }
@@ -150,6 +269,7 @@ pub async fn try_with_item_on_block(
     world: &Arc<World>,
     tile_entities: &Arc<RwLock<TileEntityStore>>,
     fluid_queue: &Arc<RwLock<FluidQueue>>,
+    projectiles: &Arc<RwLock<Vec<Projectile>>>,
     channels: &Channels,
     clicked: Option<(i32, i32, i32)>,
 ) -> bool {
@@ -263,7 +383,7 @@ pub async fn try_with_item_on_block(
                 .ok();
             return true;
         }
-        323 => {
+        items::SIGN => {
             let Some(face) = &place.face else {
                 return false;
             };
@@ -328,6 +448,42 @@ pub async fn try_with_item_on_block(
                 },
             )
             .await;
+            return true;
+        }
+        items::FIREWORKS => {
+            let nbt = state.inventory.slots[state.held_slot as usize]
+                .as_ref()
+                .and_then(|slot| slot.nbt.as_ref());
+            let stages = firework_flight_stages(nbt);
+            let lifetime = {
+                let mut rng = rand::rng();
+                firework_lifetime(stages, (rng.random_range(0..6), rng.random_range(0..7)))
+            };
+
+            let offset = |c: u8| c.min(15) as f64 / 16.0;
+            let x = place.x as f64 + offset(place.cursor_x);
+            let y = place.y as f64 + offset(place.cursor_y);
+            let z = place.z as f64 + offset(place.cursor_z);
+
+            spawn_projectile(
+                state,
+                ProjectileKind::Firework { lifetime },
+                (x, y, z),
+                (0.0, 0.5, 0.0),
+                projectiles,
+                channels,
+            )
+            .await;
+            channels
+                .sound_tx
+                .send(("fireworks.launch", x, y, z, 3.0, 63))
+                .ok();
+
+            if state.gamemode == GameMode::Survival {
+                state
+                    .consume_held_one(framed, player_registry, item_registry, channels)
+                    .await;
+            }
             return true;
         }
         _ => {}
@@ -404,6 +560,7 @@ pub async fn try_with_block(
     world: &Arc<World>,
     tile_entities: &Arc<RwLock<TileEntityStore>>,
     fluid_queue: &Arc<RwLock<FluidQueue>>,
+    projectiles: &Arc<RwLock<Vec<Projectile>>>,
     channels: &Channels,
     recipes: &Arc<RecipeRegistry>,
 ) -> bool {
@@ -421,6 +578,7 @@ pub async fn try_with_block(
         world,
         tile_entities,
         fluid_queue,
+        projectiles,
         channels,
         Some((place.x, place.y as i32, place.z)),
     )

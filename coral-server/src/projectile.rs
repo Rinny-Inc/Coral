@@ -1,4 +1,30 @@
-use crate::entity_sync::{ARROW_SYNC_TICKS, FISHING_HOOK_SYNC_TICKS, SPLASH_POTION_SYNC_TICKS};
+use coral_types::{SPLASH_POTION_BIT, ids::items, nbt::NbtTag};
+
+use crate::entity_sync::{
+    ARROW_SYNC_TICKS, ENDER_EYE_SYNC_TICKS, FISHING_HOOK_SYNC_TICKS, THROWN_SYNC_TICKS,
+};
+
+pub const THROW_SPEED: f64 = 1.5;
+pub const POTION_THROW_SPEED: f64 = 0.5;
+
+pub const LOB_PITCH_OFFSET: f32 = -20.0;
+const THROW_SPREAD: f64 = 0.007_499_999_832_361_937;
+
+pub const ENDER_EYE_LIFETIME_TICKS: u32 = 80;
+pub const ENDER_EYE_DROP_IN_FIVE: u32 = 4;
+
+pub const LARGE_FIREBALL_POWER: f32 = 1.0;
+pub const SMALL_FIREBALL_DAMAGE: f32 = 5.0;
+pub const LARGE_FIREBALL_DAMAGE: f32 = 6.0;
+
+pub const BALLISTIC_DRAG: f64 = 0.99;
+pub const FIREBALL_DRAG: f64 = 0.95;
+pub const FIREWORK_SPEEDUP: f64 = 1.15;
+pub const FIREWORK_LIFT: f64 = 0.04;
+pub const EYE_TURN_RATE: f64 = 0.0025;
+pub const EYE_CLIMB_RATE: f64 = 0.014_999_999_664_723_873;
+
+pub const ARROW_GROUND_LIFETIME_TICKS: u32 = 6000;
 
 #[derive(Debug, Clone)]
 pub struct Projectile {
@@ -13,6 +39,7 @@ pub struct Projectile {
     pub vz: f64,
     pub ticks_alive: u32,
     pub left_owner: bool,
+    pub ticks_in_ground: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +47,20 @@ pub enum ProjectileKind {
     Arrow,
     FishingHook,
     SplashPotion(i16),
+    Snowball,
+    Egg,
+    EnderPearl,
+    ExperienceBottle,
+    Fireball {
+        large: bool,
+        acceleration: (f64, f64, f64),
+    },
+    EnderEye {
+        target: (f64, f64, f64),
+    },
+    Firework {
+        lifetime: u32,
+    },
 }
 impl ProjectileKind {
     pub fn entity_id(&self) -> u8 {
@@ -27,21 +68,105 @@ impl ProjectileKind {
             Self::Arrow => 60,
             Self::FishingHook => 90,
             Self::SplashPotion(_) => 73,
+            Self::Snowball => 61,
+            Self::Egg => 62,
+            Self::EnderPearl => 65,
+            Self::ExperienceBottle => 75,
+            Self::Fireball { large: true, .. } => 63,
+            Self::Fireball { large: false, .. } => 64,
+            Self::EnderEye { .. } => 72,
+            Self::Firework { .. } => 76,
         }
+    }
+
+    pub fn sends_velocity_update(&self) -> bool {
+        !matches!(self, Self::Fireball { .. })
+    }
+
+    pub fn is_thrown_by_hand(&self) -> bool {
+        matches!(
+            self,
+            Self::SplashPotion(_)
+                | Self::Snowball
+                | Self::Egg
+                | Self::EnderPearl
+                | Self::ExperienceBottle
+        )
+    }
+
+    pub fn from_thrown_item(item_id: i16, metadata: i16) -> Option<Self> {
+        Some(match item_id {
+            items::SNOWBALL => Self::Snowball,
+            items::EGG => Self::Egg,
+            items::ENDER_PEARL => Self::EnderPearl,
+            items::EXPERIENCE_BOTTLE => Self::ExperienceBottle,
+            items::POTION if metadata & SPLASH_POTION_BIT != 0 => Self::SplashPotion(metadata),
+            _ => return None,
+        })
     }
 
     pub fn sync_ticks(&self) -> u32 {
         match self {
             Self::Arrow => ARROW_SYNC_TICKS,
             Self::FishingHook => FISHING_HOOK_SYNC_TICKS,
-            Self::SplashPotion(_) => SPLASH_POTION_SYNC_TICKS,
+            Self::EnderEye { .. } => ENDER_EYE_SYNC_TICKS,
+            _ => THROWN_SYNC_TICKS,
         }
+    }
+
+    pub fn expires_after(&self) -> Option<u32> {
+        match self {
+            Self::EnderEye { .. } => Some(ENDER_EYE_LIFETIME_TICKS),
+            Self::Firework { lifetime } => Some(*lifetime),
+            _ => None,
+        }
+    }
+
+    pub fn collides_with_blocks(&self) -> bool {
+        !matches!(self, Self::EnderEye { .. } | Self::Firework { .. })
     }
 
     pub fn gravity(&self) -> f64 {
         match self {
             Self::Arrow | Self::SplashPotion(_) => 0.05,
-            Self::FishingHook => 0.03,
+            Self::ExperienceBottle => 0.07,
+            Self::FishingHook | Self::Snowball | Self::Egg | Self::EnderPearl => 0.03,
+            Self::Fireball { .. } | Self::EnderEye { .. } | Self::Firework { .. } => 0.0,
+        }
+    }
+
+    pub fn spawn_data(&self, owner_entity_id: i32, own_entity_id: i32) -> i32 {
+        match self {
+            Self::Arrow => {
+                if owner_entity_id == 0 {
+                    own_entity_id
+                } else {
+                    owner_entity_id + 1
+                }
+            }
+            Self::FishingHook => {
+                if owner_entity_id == 0 {
+                    own_entity_id
+                } else {
+                    owner_entity_id
+                }
+            }
+            Self::SplashPotion(metadata) => *metadata as i32,
+            _ => 0,
+        }
+    }
+
+    pub fn throw_speed(&self) -> f64 {
+        match self {
+            Self::SplashPotion(_) => POTION_THROW_SPEED,
+            _ => THROW_SPEED,
+        }
+    }
+
+    pub fn throw_pitch_offset(&self) -> f32 {
+        match self {
+            Self::SplashPotion(_) => LOB_PITCH_OFFSET,
+            _ => 0.0,
         }
     }
 }
@@ -63,6 +188,166 @@ pub fn launch_velocity(
         aim.1 * speed + owner_velocity.1,
         aim.2 * speed + owner_velocity.2,
     )
+}
+
+pub fn throw_origin(x: f64, eye_y: f64, z: f64, yaw: f32) -> (f64, f64, f64) {
+    let yaw_rad = (yaw as f64).to_radians();
+    (
+        x - yaw_rad.cos() * 0.16,
+        eye_y - 0.1,
+        z - yaw_rad.sin() * 0.16,
+    )
+}
+
+pub fn throw_velocity(
+    yaw: f32,
+    pitch: f32,
+    speed: f64,
+    pitch_offset: f32,
+    spread: (f64, f64, f64),
+) -> (f64, f64, f64) {
+    let yaw_rad = (yaw as f64).to_radians();
+    let pitch_rad = (pitch as f64).to_radians();
+    let lob_rad = ((pitch + pitch_offset) as f64).to_radians();
+
+    let mut vx = -yaw_rad.sin() * pitch_rad.cos();
+    let mut vy = -lob_rad.sin();
+    let mut vz = yaw_rad.cos() * pitch_rad.cos();
+
+    let length = (vx * vx + vy * vy + vz * vz).sqrt();
+    if length > 0.0 {
+        vx /= length;
+        vy /= length;
+        vz /= length;
+    }
+
+    vx += spread.0 * THROW_SPREAD;
+    vy += spread.1 * THROW_SPREAD;
+    vz += spread.2 * THROW_SPREAD;
+
+    (vx * speed, vy * speed, vz * speed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Flight {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+}
+
+pub fn firework_flight_stages(nbt: Option<&NbtTag>) -> u8 {
+    fn field<'a>(tag: &'a NbtTag, name: &str) -> Option<&'a NbtTag> {
+        match tag {
+            NbtTag::Compound(fields) => fields.iter().find(|(key, _)| key == name).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    let Some(fireworks) = nbt.and_then(|tag| field(tag, "Fireworks")) else {
+        return 0;
+    };
+    match field(fireworks, "Flight") {
+        Some(NbtTag::Byte(stages)) => (*stages).clamp(0, 4) as u8,
+        _ => 0,
+    }
+}
+
+pub fn advance(kind: &ProjectileKind, flight: Flight) -> Flight {
+    let mut next = flight;
+
+    match kind {
+        ProjectileKind::Fireball { acceleration, .. } => {
+            next.x += next.vx;
+            next.y += next.vy;
+            next.z += next.vz;
+
+            next.vx = (next.vx + acceleration.0) * FIREBALL_DRAG;
+            next.vy = (next.vy + acceleration.1) * FIREBALL_DRAG;
+            next.vz = (next.vz + acceleration.2) * FIREBALL_DRAG;
+        }
+        ProjectileKind::Firework { .. } => {
+            next.vx *= FIREWORK_SPEEDUP;
+            next.vz *= FIREWORK_SPEEDUP;
+            next.vy += FIREWORK_LIFT;
+
+            next.x += next.vx;
+            next.y += next.vy;
+            next.z += next.vz;
+        }
+
+        ProjectileKind::EnderEye { target } => {
+            next.x += next.vx;
+            next.y += next.vy;
+            next.z += next.vz;
+
+            let to_x = target.0 - next.x;
+            let to_z = target.2 - next.z;
+            let remaining = (to_x * to_x + to_z * to_z).sqrt();
+            let bearing = to_z.atan2(to_x);
+
+            let speed = (next.vx * next.vx + next.vz * next.vz).sqrt();
+            let mut speed = speed + (remaining - speed * EYE_TURN_RATE);
+            if remaining < 1.0 {
+                speed *= 0.8;
+                next.vy *= 0.8;
+            }
+
+            next.vx = bearing.cos() * speed;
+            next.vz = bearing.sin() * speed;
+
+            next.vy += if next.y < target.1 {
+                (1.0 - next.vy) * EYE_CLIMB_RATE
+            } else {
+                (-1.0 - next.vy) * EYE_CLIMB_RATE
+            };
+        }
+        other => {
+            next.x += next.vx;
+            next.y += next.vy;
+            next.z += next.vz;
+
+            next.vx *= BALLISTIC_DRAG;
+            next.vy *= BALLISTIC_DRAG;
+            next.vz *= BALLISTIC_DRAG;
+            next.vy -= other.gravity();
+        }
+    }
+    next
+}
+
+pub fn fireball_acceleration(aim: (f64, f64, f64)) -> (f64, f64, f64) {
+    let length = (aim.0 * aim.0 + aim.1 * aim.1 + aim.2 * aim.2).sqrt();
+    if length == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    (
+        aim.0 / length * 0.1,
+        aim.1 / length * 0.1,
+        aim.2 / length * 0.1,
+    )
+}
+
+pub fn ender_eye_target(from: (f64, f64, f64), stronghold: (f64, f64, f64)) -> (f64, f64, f64) {
+    let to_x = stronghold.0 - from.0;
+    let to_z = stronghold.2 - from.2;
+    let distance = (to_x * to_x + to_z * to_z).sqrt();
+
+    if distance > 12.0 {
+        (
+            from.0 + to_x / distance * 12.0,
+            from.1 + 8.0,
+            from.2 + to_z / distance * 12.0,
+        )
+    } else {
+        stronghold
+    }
+}
+
+pub fn firework_lifetime(flight_stages: u8, rolls: (u32, u32)) -> u32 {
+    10 * (1 + flight_stages as u32) + rolls.0.min(5) + rolls.1.min(6)
 }
 
 #[cfg(test)]
@@ -214,5 +499,498 @@ mod tests {
         assert_eq!(ProjectileKind::Arrow.entity_id(), 60);
         assert_eq!(ProjectileKind::FishingHook.entity_id(), 90);
         assert_eq!(ProjectileKind::SplashPotion(0).entity_id(), 73);
+    }
+
+    mod throwing {
+        use super::*;
+
+        const NO_SPREAD: (f64, f64, f64) = (0.0, 0.0, 0.0);
+
+        fn length(v: (f64, f64, f64)) -> f64 {
+            (v.0 * v.0 + v.1 * v.1 + v.2 * v.2).sqrt()
+        }
+
+        #[test]
+        fn the_launch_speed_is_exactly_the_kinds_speed() {
+            for pitch in [-90.0, -45.0, 0.0, 45.0, 90.0] {
+                for yaw in [-180.0, -90.0, 0.0, 90.0] {
+                    let v = throw_velocity(yaw, pitch, THROW_SPEED, 0.0, NO_SPREAD);
+                    assert!(
+                        (length(v) - THROW_SPEED).abs() < 1e-9,
+                        "yaw {yaw} pitch {pitch} gave speed {}",
+                        length(v)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_potion_leaves_the_hand_at_a_third_of_the_speed() {
+            let snowball = throw_velocity(0.0, 0.0, THROW_SPEED, 0.0, NO_SPREAD);
+            let potion = throw_velocity(0.0, 0.0, POTION_THROW_SPEED, 0.0, NO_SPREAD);
+            assert!((length(snowball) / length(potion) - 3.0).abs() < 1e-9);
+        }
+
+        #[test]
+        fn yaw_zero_throws_south() {
+            let (vx, _, vz) = throw_velocity(0.0, 0.0, THROW_SPEED, 0.0, NO_SPREAD);
+            assert!(vx.abs() < 1e-9, "drifted on x: {vx}");
+            assert!(vz > 0.0, "not thrown south: {vz}");
+        }
+
+        #[test]
+        fn yaw_ninety_throws_west() {
+            let (vx, _, vz) = throw_velocity(90.0, 0.0, THROW_SPEED, 0.0, NO_SPREAD);
+            assert!(vx < 0.0, "not thrown west: {vx}");
+            assert!(vz.abs() < 1e-9, "drifted on z: {vz}");
+        }
+
+        #[test]
+        fn looking_level_throws_level() {
+            let (_, vy, _) = throw_velocity(0.0, 0.0, THROW_SPEED, 0.0, NO_SPREAD);
+            assert!(vy.abs() < 1e-9, "level throw rose or fell: {vy}");
+        }
+
+        #[test]
+        fn looking_down_throws_down() {
+            let (_, vy, _) = throw_velocity(0.0, 90.0, THROW_SPEED, 0.0, NO_SPREAD);
+            assert!(vy < 0.0, "throw went up while looking down: {vy}");
+        }
+
+        #[test]
+        fn the_lob_offset_sends_a_level_throw_upward() {
+            let flat = throw_velocity(0.0, 0.0, POTION_THROW_SPEED, 0.0, NO_SPREAD);
+            let lobbed = throw_velocity(0.0, 0.0, POTION_THROW_SPEED, LOB_PITCH_OFFSET, NO_SPREAD);
+            assert!(flat.1.abs() < 1e-9);
+            assert!(lobbed.1 > 0.0, "potion was not lobbed: {}", lobbed.1);
+            assert!((length(lobbed) - POTION_THROW_SPEED).abs() < 1e-9);
+        }
+
+        #[test]
+        fn the_lob_offset_is_not_the_same_as_aiming_upward() {
+            let lobbed = throw_velocity(0.0, 0.0, POTION_THROW_SPEED, LOB_PITCH_OFFSET, NO_SPREAD);
+            let aimed_up =
+                throw_velocity(0.0, LOB_PITCH_OFFSET, POTION_THROW_SPEED, 0.0, NO_SPREAD);
+
+            assert!(lobbed.1 > 0.0 && aimed_up.1 > 0.0, "neither went up");
+            assert!(
+                lobbed.2 > aimed_up.2,
+                "lobbing threw no further than aiming up: {} vs {}",
+                lobbed.2,
+                aimed_up.2
+            );
+            for v in [lobbed, aimed_up] {
+                assert!((length(v) - POTION_THROW_SPEED).abs() < 1e-9);
+            }
+        }
+
+        #[test]
+        fn the_origin_sits_a_tenth_below_the_eyes() {
+            let (_, y, _) = throw_origin(10.0, 65.62, -4.0, 0.0);
+            assert!((y - 65.52).abs() < 1e-9, "not a tenth below the eyes: {y}");
+        }
+
+        #[test]
+        fn the_origin_offset_is_sideways_not_backwards() {
+            for yaw in [-180.0f32, -90.0, -33.0, 0.0, 45.0, 90.0, 170.0] {
+                let (dx, _, dz) = throw_origin(0.0, 0.0, 0.0, yaw);
+                let (fx, _, fz) = throw_velocity(yaw, 0.0, 1.0, 0.0, NO_SPREAD);
+                let along_facing = dx * fx + dz * fz;
+                assert!(
+                    along_facing.abs() < 1e-9,
+                    "yaw {yaw}: origin is {along_facing} along the throw"
+                );
+            }
+        }
+
+        #[test]
+        fn at_yaw_zero_the_offset_is_on_x() {
+            let (x, _, z) = throw_origin(10.0, 0.0, -4.0, 0.0);
+            assert!((x - 9.84).abs() < 1e-9, "x not shifted: {x}");
+            assert!((z - -4.0).abs() < 1e-9, "z should be untouched: {z}");
+        }
+
+        #[test]
+        fn the_origin_offset_follows_the_yaw() {
+            for yaw in [-180.0, -135.0, -90.0, 0.0, 45.0, 90.0, 179.0] {
+                let (x, _, z) = throw_origin(0.0, 0.0, 0.0, yaw);
+                let offset = (x * x + z * z).sqrt();
+                assert!((offset - 0.16).abs() < 1e-9, "yaw {yaw} offset {offset}");
+            }
+        }
+
+        #[test]
+        fn spread_moves_the_throw_but_barely() {
+            let straight = throw_velocity(0.0, 0.0, THROW_SPEED, 0.0, NO_SPREAD);
+            let spread = throw_velocity(0.0, 0.0, THROW_SPEED, 0.0, (1.0, 1.0, 1.0));
+            assert_ne!(straight, spread);
+            let drift = (
+                spread.0 - straight.0,
+                spread.1 - straight.1,
+                spread.2 - straight.2,
+            );
+            assert!(
+                length(drift) < 0.02,
+                "spread far too wide: {}",
+                length(drift)
+            );
+        }
+
+        #[test]
+        fn a_bobber_carries_its_angler_so_the_client_can_build_it() {
+            let hook = ProjectileKind::FishingHook;
+            assert_eq!(hook.spawn_data(7, 12), 7);
+            assert_eq!(hook.spawn_data(0, 12), 12);
+        }
+
+        #[test]
+        fn an_arrow_carries_its_shooter_plus_one() {
+            assert_eq!(ProjectileKind::Arrow.spawn_data(7, 12), 8);
+            assert_eq!(ProjectileKind::Arrow.spawn_data(0, 12), 12);
+        }
+
+        #[test]
+        fn only_an_owned_arrow_or_bobber_puts_velocity_on_the_wire() {
+            for kind in [
+                ProjectileKind::Snowball,
+                ProjectileKind::Egg,
+                ProjectileKind::EnderPearl,
+                ProjectileKind::ExperienceBottle,
+            ] {
+                assert_eq!(kind.spawn_data(7, 12), 0, "{kind:?}");
+                assert!(kind.sends_velocity_update(), "{kind:?} would never move");
+            }
+            let potion = ProjectileKind::SplashPotion(16389);
+            assert!(potion.spawn_data(7, 12) > 0);
+            assert!(potion.sends_velocity_update());
+        }
+
+        #[test]
+        fn a_thrown_potion_carries_which_potion_it_is() {
+            let healing = ProjectileKind::SplashPotion(16389);
+            assert_eq!(healing.spawn_data(7, 12), 16389);
+            for raw in [SPLASH_POTION_BIT, 0x4005, 0x4025, 0x6005] {
+                assert!(ProjectileKind::SplashPotion(raw).spawn_data(0, 0) > 0);
+            }
+            assert_eq!(healing.spawn_data(0, 99), 16389);
+        }
+
+        #[test]
+        fn a_thrown_potion_carries_no_owner() {
+            assert_ne!(ProjectileKind::SplashPotion(16388).spawn_data(7, 12), 7);
+            assert_ne!(ProjectileKind::SplashPotion(16388).spawn_data(7, 12), 8);
+        }
+    }
+
+    mod motion {
+        use super::*;
+
+        fn at_rest() -> Flight {
+            Flight {
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+            }
+        }
+
+        fn flying(vx: f64, vy: f64, vz: f64) -> Flight {
+            Flight {
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                vx,
+                vy,
+                vz,
+            }
+        }
+
+        fn run(kind: &ProjectileKind, mut f: Flight, ticks: u32) -> Flight {
+            for _ in 0..ticks {
+                f = advance(kind, f);
+            }
+            f
+        }
+
+        fn fireball(large: bool, aim: (f64, f64, f64)) -> ProjectileKind {
+            ProjectileKind::Fireball {
+                large,
+                acceleration: fireball_acceleration(aim),
+            }
+        }
+
+        #[test]
+        fn a_throwable_moves_before_it_is_slowed() {
+            let start = flying(1.5, 0.0, 0.0);
+            let after = advance(&ProjectileKind::Snowball, start);
+            assert!(
+                (after.x - 1.5).abs() < 1e-12,
+                "first tick was damped: {}",
+                after.x
+            );
+        }
+
+        #[test]
+        fn gravity_is_not_damped_by_the_same_ticks_drag() {
+            let after = advance(&ProjectileKind::Snowball, at_rest());
+            assert!(
+                (after.vy + ProjectileKind::Snowball.gravity()).abs() < 1e-12,
+                "gravity was damped: {}",
+                after.vy
+            );
+        }
+
+        #[test]
+        fn a_throwable_falls_and_slows_down() {
+            let after = run(&ProjectileKind::Snowball, flying(1.5, 0.0, 0.0), 20);
+            assert!(after.y < 64.0, "did not fall");
+            assert!(
+                after.vx < 1.5 && after.vx > 0.0,
+                "horizontal speed: {}",
+                after.vx
+            );
+        }
+
+        #[test]
+        fn a_bottle_drops_faster_than_a_snowball() {
+            let bottle = run(&ProjectileKind::ExperienceBottle, flying(1.5, 0.0, 0.0), 20);
+            let snowball = run(&ProjectileKind::Snowball, flying(1.5, 0.0, 0.0), 20);
+            assert!(bottle.y < snowball.y, "{} vs {}", bottle.y, snowball.y);
+        }
+
+        #[test]
+        fn a_fireball_does_not_fall() {
+            let kind = fireball(true, (0.0, 0.0, 1.0));
+            let after = run(&kind, at_rest(), 100);
+            assert!(
+                (after.y - 64.0).abs() < 1e-9,
+                "fireball fell to {}",
+                after.y
+            );
+            assert!(after.z > 0.0, "fireball did not travel: {}", after.z);
+        }
+
+        #[test]
+        fn a_fireball_starts_from_rest_and_settles_at_a_steady_speed() {
+            let kind = fireball(true, (0.0, 0.0, 1.0));
+            let mut f = at_rest();
+            assert_eq!(f.vz, 0.0);
+
+            f = run(&kind, f, 400);
+            assert!((f.vz - 1.9).abs() < 1e-6, "terminal speed was {}", f.vz);
+        }
+
+        #[test]
+        fn a_fireballs_aim_decides_only_its_direction() {
+            let short = fireball_acceleration((0.0, 0.0, 1.0));
+            let long = fireball_acceleration((0.0, 0.0, 1000.0));
+            assert_eq!(short, long);
+
+            let length = (short.0 * short.0 + short.1 * short.1 + short.2 * short.2).sqrt();
+            assert!((length - 0.1).abs() < 1e-12, "acceleration {length}");
+        }
+
+        #[test]
+        fn a_zero_aim_does_not_divide_by_zero() {
+            assert_eq!(fireball_acceleration((0.0, 0.0, 0.0)), (0.0, 0.0, 0.0));
+        }
+
+        #[test]
+        fn a_firework_climbs_on_its_very_first_tick() {
+            let kind = ProjectileKind::Firework { lifetime: 30 };
+            let after = advance(&kind, flying(0.0, 0.05, 0.0));
+            assert!(after.y > 64.0, "firework did not leave the ground");
+            assert!((after.vy - 0.09).abs() < 1e-12, "lift was {}", after.vy);
+        }
+
+        #[test]
+        fn a_firework_speeds_up_rather_than_slowing_down() {
+            let kind = ProjectileKind::Firework { lifetime: 30 };
+            let mut f = flying(0.001, 0.05, 0.0);
+            let mut last = 0.0;
+            for _ in 0..10 {
+                let before = f.y;
+                f = advance(&kind, f);
+                let climbed = f.y - before;
+                assert!(climbed > last, "climb rate fell: {climbed} after {last}");
+                last = climbed;
+            }
+        }
+
+        #[test]
+        fn a_firework_lifetime_follows_its_flight_stages() {
+            assert_eq!(firework_lifetime(1, (0, 0)), 20);
+            assert_eq!(firework_lifetime(2, (0, 0)), 30);
+            assert_eq!(firework_lifetime(3, (0, 0)), 40);
+            assert_eq!(firework_lifetime(1, (5, 6)), 31);
+            assert_eq!(firework_lifetime(1, (99, 99)), 31);
+        }
+
+        #[test]
+        fn an_eye_of_ender_flies_toward_its_target() {
+            let kind = ProjectileKind::EnderEye {
+                target: (0.0, 72.0, 12.0),
+            };
+            let after = run(&kind, flying(0.0, 0.0, 0.5), 40);
+            assert!(after.z > 0.5, "eye did not advance: {}", after.z);
+            assert!(after.y > 64.0, "eye did not climb toward its target");
+        }
+
+        #[test]
+        fn an_eye_of_ender_turns_toward_a_target_behind_it() {
+            let kind = ProjectileKind::EnderEye {
+                target: (0.0, 64.0, 20.0),
+            };
+            let after = run(&kind, flying(0.0, 0.0, -0.5), 5);
+            assert!(after.vz > 0.0, "eye never turned around: {}", after.vz);
+        }
+
+        #[test]
+        fn an_eye_of_ender_does_not_fall() {
+            let kind = ProjectileKind::EnderEye {
+                target: (0.0, 64.0, 50.0),
+            };
+            let after = run(&kind, flying(0.0, 0.0, 0.5), 60);
+            assert!(after.y > 60.0, "eye sank to {}", after.y);
+        }
+
+        #[test]
+        fn a_distant_stronghold_is_only_followed_twelve_blocks() {
+            let target = ender_eye_target((0.0, 64.0, 0.0), (0.0, 64.0, 1000.0));
+            assert!((target.2 - 12.0).abs() < 1e-9, "flew {} blocks", target.2);
+            assert!((target.1 - 72.0).abs() < 1e-9, "did not rise eight blocks");
+        }
+
+        #[test]
+        fn a_near_stronghold_is_flown_to_directly() {
+            let target = ender_eye_target((0.0, 64.0, 0.0), (3.0, 40.0, 4.0));
+            assert_eq!(target, (3.0, 40.0, 4.0));
+        }
+
+        #[test]
+        fn the_twelve_block_cutoff_keeps_the_bearing() {
+            for (sx, sz) in [(300.0, 400.0), (-300.0, 400.0), (-1000.0, -20.0)] {
+                let target = ender_eye_target((0.0, 64.0, 0.0), (sx, 64.0, sz));
+                let full = sz.atan2(sx);
+                let short = target.2.atan2(target.0);
+                assert!(
+                    (full - short).abs() < 1e-9,
+                    "bearing drifted for ({sx}, {sz})"
+                );
+                let reach = (target.0 * target.0 + target.2 * target.2).sqrt();
+                assert!((reach - 12.0).abs() < 1e-9, "reach {reach}");
+            }
+        }
+
+        #[test]
+        fn only_the_eye_and_the_firework_pass_through_blocks() {
+            assert!(
+                !ProjectileKind::EnderEye {
+                    target: (0.0, 0.0, 0.0)
+                }
+                .collides_with_blocks()
+            );
+            assert!(!ProjectileKind::Firework { lifetime: 30 }.collides_with_blocks());
+            for kind in [
+                ProjectileKind::Arrow,
+                ProjectileKind::Snowball,
+                ProjectileKind::EnderPearl,
+                fireball(true, (0.0, 0.0, 1.0)),
+            ] {
+                assert!(
+                    kind.collides_with_blocks(),
+                    "{kind:?} passes through blocks"
+                );
+            }
+        }
+
+        #[test]
+        fn only_the_eye_and_the_firework_die_of_old_age() {
+            assert_eq!(
+                ProjectileKind::EnderEye {
+                    target: (0.0, 0.0, 0.0)
+                }
+                .expires_after(),
+                Some(ENDER_EYE_LIFETIME_TICKS)
+            );
+            assert_eq!(
+                ProjectileKind::Firework { lifetime: 37 }.expires_after(),
+                Some(37)
+            );
+            assert_eq!(ProjectileKind::Arrow.expires_after(), None);
+            assert_eq!(fireball(false, (0.0, 0.0, 1.0)).expires_after(), None);
+        }
+
+        #[test]
+        fn the_two_fireball_sizes_are_different_entities() {
+            assert_eq!(fireball(true, (0.0, 0.0, 1.0)).entity_id(), 63);
+            assert_eq!(fireball(false, (0.0, 0.0, 1.0)).entity_id(), 64);
+        }
+
+        #[test]
+        fn the_new_kinds_carry_no_owner_in_their_spawn_packet() {
+            for kind in [
+                fireball(true, (0.0, 0.0, 1.0)),
+                fireball(false, (0.0, 0.0, 1.0)),
+                ProjectileKind::EnderEye {
+                    target: (0.0, 0.0, 0.0),
+                },
+                ProjectileKind::Firework { lifetime: 30 },
+            ] {
+                assert_eq!(kind.spawn_data(7, 12), 0, "{kind:?}");
+            }
+        }
+    }
+
+    mod firework_nbt {
+        use super::*;
+
+        fn tagged(stages: i8) -> NbtTag {
+            NbtTag::Compound(vec![(
+                "Fireworks".to_string(),
+                NbtTag::Compound(vec![("Flight".to_string(), NbtTag::Byte(stages))]),
+            )])
+        }
+
+        #[test]
+        fn a_rocket_with_no_tag_still_flies() {
+            assert_eq!(firework_flight_stages(None), 0);
+            assert_eq!(firework_lifetime(firework_flight_stages(None), (0, 0)), 10);
+        }
+
+        #[test]
+        fn the_flight_tag_lengthens_the_fuse() {
+            let one = firework_lifetime(firework_flight_stages(Some(&tagged(1))), (0, 0));
+            let three = firework_lifetime(firework_flight_stages(Some(&tagged(3))), (0, 0));
+            assert_eq!(one, 20);
+            assert_eq!(three, 40);
+        }
+
+        #[test]
+        fn an_absurd_flight_tag_is_clamped() {
+            assert_eq!(firework_flight_stages(Some(&tagged(127))), 4);
+            assert_eq!(firework_flight_stages(Some(&tagged(-50))), 0);
+        }
+
+        #[test]
+        fn nbt_that_is_not_a_firework_reads_as_no_tag() {
+            assert_eq!(firework_flight_stages(Some(&NbtTag::Byte(3))), 0);
+            assert_eq!(
+                firework_flight_stages(Some(&NbtTag::Compound(vec![(
+                    "Unrelated".to_string(),
+                    NbtTag::Byte(3)
+                )]))),
+                0
+            );
+            assert_eq!(
+                firework_flight_stages(Some(&NbtTag::Compound(vec![(
+                    "Fireworks".to_string(),
+                    NbtTag::String("nope".to_string())
+                )]))),
+                0
+            );
+        }
     }
 }

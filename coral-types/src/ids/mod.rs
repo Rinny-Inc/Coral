@@ -46,6 +46,7 @@ macro_rules! item_ids {
 
 pub mod blocks;
 pub mod items;
+pub mod particles;
 
 pub const EMPTY_SLOT: i16 = -1;
 

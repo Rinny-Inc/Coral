@@ -85,12 +85,3 @@ pub fn potion_effects(metadata: i16) -> Vec<PotionEffect> {
         _ => vec![],
     }
 }
-
-pub fn is_drinkable_potion(item_id: i16) -> bool {
-    item_id == 373
-}
-pub fn is_splash_potion(item_id: i16) -> bool {
-    // TODO: helper to not use magic
-    item_id == 373 // splash potions share item id 373, throwable flag is in metadata bit 0x4000
-    // actually in 1.8: splash = metadata & 0x4000 != 0
-}

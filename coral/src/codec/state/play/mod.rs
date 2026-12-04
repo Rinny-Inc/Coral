@@ -6,6 +6,7 @@ use std::{
 
 use coral_protocol::packets::play::{
     ClientSettings, NamedSoundEffect, PlayerAbilities, PluginMessage, ResourcePackStatus,
+    WorldParticles,
     block::{
         BlockAction, BlockBreakAnimation, BlockChange, HeldItemChange, ItemEntityMetadata,
         PlayerBlockPlacement, PlayerDig,
@@ -46,10 +47,14 @@ use coral_server::{
         Player,
         registry::{PlayerRegistry, next_entity_id},
     },
-    projectile,
+    projectile::{self, ProjectileKind},
     tile_entities::TileEntityStore,
 };
-use coral_types::{GameMode, dist_xz, ext::AngleExt, ids::EMPTY_SLOT};
+use coral_types::{
+    GameMode, dist_xz,
+    ext::AngleExt,
+    ids::{EMPTY_SLOT, items},
+};
 use coral_world::{
     chunk::{ChunkData, UnloadChunk},
     playerdata::{PlayerData, save_player_data},
@@ -330,11 +335,11 @@ pub async fn play(
                     animation: EntityAnimationType::LeaveBed,
                 }).await;
             }
-            Ok((sender_eid, _id, x, _y, z, _ox, _oy, _oz, _data, _count, _extra)) = particle_rx.recv() => {
-                if state.entity_id == sender_eid || !state.has_chunk_at_pos(x as f64, z as f64) {
+            Ok((predicted_by, id, x, y, z, ox, oy, oz, data, count, extra)) = particle_rx.recv() => {
+                if (predicted_by != 0 && state.entity_id == predicted_by) || !state.has_chunk_at_pos(x as f64, z as f64) {
                     continue;
                 }
-                /*send_packet(framed, WorldParticles {
+                send_packet(framed, WorldParticles {
                     particle_id: id,
                     long_distance: false,
                     x, y, z,
@@ -344,7 +349,7 @@ pub async fn play(
                     particle_data: data,
                     count,
                     extra
-                }).await;*/
+                }).await;
             }
             Ok((from, to, message)) = private_msg_rx.recv() => {
                 if state.name != to {
@@ -392,11 +397,28 @@ pub async fn play(
                     object_type,
                     x, y, z,
                     yaw: yaw.to_byte(), pitch: pitch.to_byte(),
-                    data: owner_eid + 1,
+                    data: kind.spawn_data(owner_eid, eid),
                     vx: (vx * 8000.0) as i16,
                     vy: (vy * 8000.0) as i16,
                     vz: (vz * 8000.0) as i16,
                 }).await;
+
+                if kind.sends_velocity_update() && (vx != 0.0 || vy != 0.0 || vz != 0.0) {
+                    send_packet(framed, EntityVelocity {
+                        entity_id: eid,
+                        vx, vy, vz
+                    }).await;
+                }
+
+                if let ProjectileKind::Firework { .. } = kind {
+                    send_packet(framed, ItemEntityMetadata {
+                        entity_id: eid,
+                        index: ItemEntityMetadata::FIREWORK_INDEX,
+                        item_id: items::FIREWORKS,
+                        item_count: 1,
+                        item_damage: 0,
+                    }).await;
+                }
             }
             Ok((eid, x, y, z, yaw, pitch)) = projectile_move_rx.recv() => {
                 if !state.has_chunk_at_pos(x, z) {
@@ -502,6 +524,9 @@ pub async fn play(
             Ok((eid, status)) = entity_status_rx.recv() => {
                 let status = match status {
                     3 => EntityStatusType::DeadAnimation,
+                    6 => EntityStatusType::TameFailed,
+                    7 => EntityStatusType::TameSuccess,
+                    17 => EntityStatusType::FireworkExplode,
                     _ => EntityStatusType::HurtAnimation,
                 };
                 send_packet(framed, EntityStatus { entity_id: eid, status }).await;
@@ -568,6 +593,13 @@ pub async fn play(
                     vy: (vy * 8000.0) as i16,
                     vz: (vz * 8000.0) as i16,
                 }).await;
+
+                if data <= 0 && (vx != 0.0 || vy != 0.0 || vz != 0.0) {
+                    send_packet(framed, EntityVelocity {
+                        entity_id: eid,
+                        vx, vy, vz,
+                    }).await;
+                }
             }
             Ok((eid, x, y, z)) = falling_move_rx.recv() => {
                 if !state.has_chunk_at_pos(x, z) {
@@ -794,7 +826,8 @@ pub async fn play(
             }
 
             Ok((eid, anim)) = anim_rx.recv() => {
-                if eid == state.entity_id {
+                let self_driven = matches!(anim, EntityAnimationType::SwingArm | EntityAnimationType::Eat);
+                if self_driven && eid == state.entity_id {
                     continue;
                 }
                 send_packet(framed, EntityAnimation {
@@ -955,6 +988,7 @@ pub async fn play(
                 }).await;
                 send_packet(framed, ItemEntityMetadata {
                     entity_id: eid,
+                    index: ItemEntityMetadata::ITEM_INDEX,
                     item_id,
                     item_count: count,
                     item_damage: metadata

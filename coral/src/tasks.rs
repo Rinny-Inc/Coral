@@ -18,7 +18,7 @@ use coral_server::{
     bounding_box::EntityBounds,
     entity_sync::{Encoded, encode, needs_sync},
     entity_tracker::{EntityTracker, TrackedEntity},
-    experience::XpOrb,
+    experience::{XpOrb, orb_split},
     explosion::{
         blast_reach, destroyed_blocks, drop_chance, entity_effect, entity_radius,
         explosion_resistance, exposure,
@@ -34,12 +34,17 @@ use coral_server::{
     },
     mob::{MobRegistry, ai::tick_mob, kill},
     player::registry::{PlayerRegistry, next_entity_id},
-    projectile::{self, Projectile, ProjectileKind},
+    projectile::{
+        self, ARROW_GROUND_LIFETIME_TICKS, ENDER_EYE_DROP_IN_FIVE, Flight, LARGE_FIREBALL_POWER,
+        Projectile, ProjectileKind, advance,
+    },
     smelting::{fuel_burn_ticks, fuel_residue, smelt_result},
     tile_entities::TileEntityStore,
 };
 use coral_types::{
-    DespawnEntity, ExplosionEvent, GameMode, dist_sq3, dist3, ext::TicksExt, ids::blocks,
+    DespawnEntity, ExplosionEvent, GameMode, dist_sq3, dist3,
+    ext::TicksExt,
+    ids::{blocks, items, particles},
 };
 use coral_world::{
     anvil::tile_entity_to_nbt,
@@ -378,10 +383,17 @@ pub fn spawn_chunk_cache_cleanup_task(world: Arc<World>) {
         }
     });
 }
+
+const PEARL_FALL_DAMAGE: f32 = 5.0;
+
 pub fn spawn_projectile_task(
     projectiles: Arc<RwLock<Vec<Projectile>>>,
     world: Arc<World>,
     player_registry: Arc<PlayerRegistry>,
+    entity_tracker: Arc<RwLock<EntityTracker>>,
+    item_spawn_times: Arc<RwLock<HashMap<i32, Instant>>>,
+    item_positions: Arc<RwLock<DroppedItems>>,
+    tracking_range: f64,
     channels: Channels,
 ) {
     tokio::spawn(async move {
@@ -392,42 +404,154 @@ pub fn spawn_projectile_task(
 
             let positions = player_registry.position_snapshot().await;
 
-            let (to_remove, moves, splash_effects) = {
+            let (
+                to_remove,
+                moves,
+                splash_effects,
+                pearl_landing,
+                xp_drops,
+                eye_drop,
+                bursts,
+                explosions,
+                fires,
+                impact_particles,
+            ) = {
                 let mut list = projectiles.write().await;
                 let mut to_remove = vec![];
                 let mut moves = vec![];
                 let mut splash_effects: Vec<(Uuid, u8, u8, i32)> = vec![];
+                let mut pearl_landing: Vec<(i32, f64, f64, f64)> = vec![];
+                let mut xp_drops: Vec<(f64, f64, f64, i32)> = vec![];
+                let mut eye_drops: Vec<(f64, f64, f64)> = vec![];
+                let mut bursts: Vec<i32> = vec![];
+                let mut explosions: Vec<(f64, f64, f64)> = vec![];
+                let mut fires: Vec<(i32, i32, i32)> = vec![];
+                let mut impact_particles: Vec<(i32, f64, f64, f64, f32, i32, [i32; 2])> = vec![];
 
                 for proj in list.iter_mut() {
                     proj.ticks_alive += 1;
 
-                    let gravity = proj.kind.gravity();
-                    let drag = 0.99;
+                    if let Some(ticks) = proj.ticks_in_ground {
+                        if ticks >= ARROW_GROUND_LIFETIME_TICKS {
+                            to_remove.push(proj.entity_id);
+                        } else {
+                            proj.ticks_in_ground = Some(ticks + 1);
+                        }
+                        continue;
+                    }
 
-                    proj.vy -= gravity;
-                    proj.vx *= drag;
-                    proj.vy *= drag;
-                    proj.vz *= drag;
-                    proj.x += proj.vx;
-                    proj.y += proj.vy;
-                    proj.z += proj.vz;
+                    let next = advance(
+                        &proj.kind,
+                        Flight {
+                            x: proj.x,
+                            y: proj.y,
+                            z: proj.z,
+                            vx: proj.vx,
+                            vy: proj.vy,
+                            vz: proj.vz,
+                        },
+                    );
+                    proj.x = next.x;
+                    proj.y = next.y;
+                    proj.z = next.z;
+                    proj.vx = next.vx;
+                    proj.vy = next.vy;
+                    proj.vz = next.vz;
+
+                    if let Some(lifetime) = proj.kind.expires_after()
+                        && proj.ticks_alive >= lifetime
+                    {
+                        match &proj.kind {
+                            ProjectileKind::EnderEye { .. } => {
+                                if rand::rng().random_range(0..5) < ENDER_EYE_DROP_IN_FIVE {
+                                    eye_drops.push((proj.x, proj.y, proj.z));
+                                }
+                                to_remove.push(proj.entity_id);
+                            }
+                            ProjectileKind::Firework { .. } if proj.ticks_alive == lifetime => {
+                                bursts.push(proj.entity_id);
+                            }
+                            _ => {
+                                to_remove.push(proj.entity_id);
+                            }
+                        }
+                        continue;
+                    }
 
                     let bx = proj.x.floor() as i32;
                     let by = proj.y.floor() as i32;
                     let bz = proj.z.floor() as i32;
 
                     let block = world.get(bx, by.clamp(0, 255) as u8, bz).await;
-                    let hit_block = !block.is_air() && (0..255).contains(&by);
+                    let hit_block = proj.kind.collides_with_blocks()
+                        && !block.is_air()
+                        && (0..255).contains(&by);
 
                     if hit_block {
                         match proj.kind {
                             ProjectileKind::Arrow => {
-                                to_remove.push(proj.entity_id);
+                                proj.x -= proj.vx;
+                                proj.y -= proj.vy;
+                                proj.z -= proj.vz;
+                                let (yaw, pitch) = projectile::rotation(proj.vx, proj.vy, proj.vz);
+
+                                proj.vx = 0.0;
+                                proj.vy = 0.0;
+                                proj.vz = 0.0;
+                                proj.ticks_in_ground = Some(0);
+
+                                moves.push((proj.entity_id, proj.x, proj.y, proj.z, yaw, pitch));
                             }
                             ProjectileKind::FishingHook => {
                                 proj.vx = 0.0;
                                 proj.vy = 0.0;
                                 proj.vz = 0.0;
+                            }
+                            ProjectileKind::Fireball { large, .. } => {
+                                if large {
+                                    explosions.push((proj.x, proj.y, proj.z));
+                                } else {
+                                    fires.push((bx, by, bz));
+                                }
+                                to_remove.push(proj.entity_id);
+                            }
+                            ProjectileKind::EnderEye { .. } | ProjectileKind::Firework { .. } => {
+                                to_remove.push(proj.entity_id);
+                            }
+                            ProjectileKind::Snowball | ProjectileKind::Egg => {
+                                let (id, extra) = match proj.kind {
+                                    ProjectileKind::Egg => {
+                                        (particles::ITEM_CRACK, [items::EGG as i32, 0])
+                                    }
+                                    _ => (particles::SNOWBALL, [0, 0]),
+                                };
+                                impact_particles.push((id, proj.x, proj.y, proj.z, 0.0, 8, extra));
+                                to_remove.push(proj.entity_id);
+                            }
+                            ProjectileKind::EnderPearl => {
+                                impact_particles.push((
+                                    particles::PORTAL,
+                                    proj.x,
+                                    proj.y,
+                                    proj.z,
+                                    1.0,
+                                    32,
+                                    [0, 0],
+                                ));
+                                pearl_landing.push((proj.owner_entity_id, proj.x, proj.y, proj.z));
+                                to_remove.push(proj.entity_id);
+                            }
+                            ProjectileKind::ExperienceBottle => {
+                                let mut remaining = {
+                                    let mut rng = rand::rng();
+                                    3 + rng.random_range(0..5) + rng.random_range(0..5)
+                                };
+                                while remaining > 0 {
+                                    let orb = orb_split(remaining);
+                                    remaining -= orb;
+                                    xp_drops.push((proj.x, proj.y, proj.z, orb));
+                                }
+                                to_remove.push(proj.entity_id);
                             }
                             ProjectileKind::SplashPotion(meta) => {
                                 let effects = coral_server::items::potions::potion_effects(meta);
@@ -528,11 +652,101 @@ pub fn spawn_projectile_task(
 
                 list.retain(|p| !to_remove.contains(&p.entity_id));
                 last_sent.retain(|eid, _| !to_remove.contains(eid));
-                (to_remove, moves, splash_effects)
+                (
+                    to_remove,
+                    moves,
+                    splash_effects,
+                    pearl_landing,
+                    xp_drops,
+                    eye_drops,
+                    bursts,
+                    explosions,
+                    fires,
+                    impact_particles,
+                )
             };
 
             for mv in moves {
                 channels.projectile_move_tx.send(mv).ok();
+            }
+            for (owner_eid, x, y, z) in pearl_landing {
+                let Some(thrower) = player_registry.get_by_entity_id(owner_eid).await else {
+                    continue;
+                };
+                channels.teleport_rq_tx.send((thrower.uuid, x, y, z)).ok();
+
+                let new_health = (thrower.health - PEARL_FALL_DAMAGE).max(0.0);
+                player_registry
+                    .update_health(
+                        &thrower.uuid,
+                        new_health,
+                        thrower.food,
+                        thrower.food_saturation,
+                    )
+                    .await;
+                channels
+                    .dmg_tx
+                    .send((
+                        thrower.uuid,
+                        new_health,
+                        thrower.food,
+                        thrower.food_saturation,
+                        owner_eid,
+                    ))
+                    .ok();
+            }
+            for (id, x, y, z, spread, count, extra) in impact_particles {
+                channels
+                    .particle_tx
+                    .send((
+                        0, id, x as f32, y as f32, z as f32, spread, spread, spread, 0.0, count,
+                        extra,
+                    ))
+                    .ok();
+            }
+            for (x, y, z) in explosions {
+                channels
+                    .explosion_rq_tx
+                    .send((x, y, z, LARGE_FIREBALL_POWER))
+                    .ok();
+            }
+            for (bx, by, bz) in fires {
+                let above = (by + 1).clamp(0, 255);
+                if world.get(bx, above as u8, bz).await.is_air() {
+                    world
+                        .set(bx, above as u8, bz, Block::new(blocks::FIRE, 0))
+                        .await;
+                    channels
+                        .block_tx
+                        .send((bx, above, bz, blocks::FIRE as i32, 0))
+                        .ok();
+                }
+            }
+
+            for eid in bursts {
+                channels.entity_status_tx.send((eid, 17)).ok();
+            }
+
+            for (x, y, z) in eye_drop {
+                spawn_world_drop(
+                    (x, y, z),
+                    (items::ENDER_EYE, 1, 0),
+                    &entity_tracker,
+                    &item_spawn_times,
+                    &item_positions,
+                    tracking_range,
+                    &channels,
+                )
+                .await;
+            }
+
+            for (x, y, z, amount) in xp_drops {
+                let orb = next_entity_id();
+                entity_tracker
+                    .write()
+                    .await
+                    .track(TrackedEntity::experience_orb(orb, x, y, z, tracking_range));
+                channels.xp_orb_spawn_tx.send((orb, x, y, z, amount)).ok();
             }
             if !to_remove.is_empty() {
                 channels.despawn_tx.send(to_remove).ok();

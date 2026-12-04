@@ -72,7 +72,7 @@ pub(in crate::codec::state::play) async fn player_dig(
         DigStatus::CancelDig => cancel_dig(state, ctx),
         DigStatus::FinishDig => finish_dig(framed, state, ctx).await,
         DigStatus::DropItem(is_itemstack) => drop_item(is_itemstack, framed, state, ctx).await,
-        DigStatus::ShootOrFinishEating => shoot_or_finish_eating(framed, state, ctx).await,
+        DigStatus::ShootOrFinishEating => shoot_or_finish_eating(state, ctx).await,
     }
 }
 
@@ -362,11 +362,7 @@ async fn drop_item(
     Flow::Continue
 }
 
-async fn shoot_or_finish_eating(
-    framed: &mut Framed<TcpStream, Codec>,
-    state: &mut PlayerState,
-    ctx: &PlayCtx<'_>,
-) -> Flow {
+async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> Flow {
     if let Some(charge_start) = state.bow_charging.take()
         && state.held_item.id() == items::BOW
     {
@@ -395,6 +391,7 @@ async fn shoot_or_finish_eating(
                 vz: dz * speed + state.velocity.2,
                 ticks_alive: 0,
                 left_owner: false,
+                ticks_in_ground: None,
             };
 
             ctx.projectiles.write().await.push(proj.clone());
@@ -424,52 +421,6 @@ async fn shoot_or_finish_eating(
         }
         return Flow::Continue;
     }
-    if state.held_item.id() == items::POTION {
-        let meta = state.inventory.slots[state.held_slot as usize]
-            .as_ref()
-            .map(|s| s.metadata)
-            .unwrap_or(0);
-        let is_splash = (meta & 0x4000i16) != 0;
-        if is_splash && let Some(p) = ctx.player_registry.get(&state.uuid).await {
-            let (dx, dy, dz) = p.get_head_direction();
-            let speed = 0.5;
-            let proj_eid = next_entity_id();
-
-            let proj = Projectile {
-                entity_id: proj_eid,
-                owner_entity_id: state.entity_id,
-                kind: ProjectileKind::SplashPotion(meta),
-                x: p.x,
-                y: p.y + 1.5,
-                z: p.z,
-                vx: dx * speed,
-                vy: dy * speed + 0.1,
-                vz: dz * speed,
-                ticks_alive: 0,
-                left_owner: false,
-            };
-
-            ctx.projectiles.write().await.push(proj.clone());
-            ctx.channels
-                .projectile_spawn_tx
-                .send((
-                    proj_eid,
-                    state.entity_id,
-                    ProjectileKind::SplashPotion(meta),
-                    proj.x,
-                    proj.y,
-                    proj.z,
-                    proj.vx,
-                    proj.vy,
-                    proj.vz,
-                ))
-                .ok();
-
-            state
-                .consume_held_one(framed, ctx.player_registry, ctx.item_registry, ctx.channels)
-                .await;
-        }
-    }
     Flow::Continue
 }
 
@@ -481,6 +432,7 @@ pub(in crate::codec::state::play) async fn player_block_placement(
 ) -> Flow {
     let Some(face) = place.face else {
         if interact::try_with_item(
+            framed,
             state,
             ctx.item_registry,
             ctx.player_registry,
@@ -500,6 +452,7 @@ pub(in crate::codec::state::play) async fn player_block_placement(
             ctx.world,
             ctx.tile_entities,
             ctx.fluid_queue,
+            ctx.projectiles,
             ctx.channels,
             None,
         )
@@ -523,6 +476,7 @@ pub(in crate::codec::state::play) async fn player_block_placement(
         ctx.world,
         ctx.tile_entities,
         ctx.fluid_queue,
+        ctx.projectiles,
         ctx.channels,
         ctx.recipes,
     )

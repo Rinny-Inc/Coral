@@ -61,6 +61,71 @@ pub fn xp_needed_for_level(level: i32) -> i32 {
     2 * level + 7
 }
 
+pub fn orb_split(amount: i32) -> i32 {
+    const LADDER: [i32; 10] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3];
+    LADDER
+        .into_iter()
+        .find(|step| amount >= *step)
+        .unwrap_or(1)
+        .min(amount.max(1))
+}
+
+#[cfg(test)]
+mod orb_split_tests {
+    use super::*;
+
+    #[test]
+    fn small_payouts_come_out_as_single_points() {
+        for amount in 1..3 {
+            assert_eq!(orb_split(amount), 1, "amount {amount}");
+        }
+    }
+
+    #[test]
+    fn the_ladder_steps_where_vanilla_steps() {
+        assert_eq!(orb_split(3), 3);
+        assert_eq!(orb_split(6), 3);
+        assert_eq!(orb_split(7), 7);
+        assert_eq!(orb_split(16), 7);
+        assert_eq!(orb_split(17), 17);
+        assert_eq!(orb_split(2477), 2477);
+        assert_eq!(orb_split(100_000), 2477);
+    }
+
+    #[test]
+    fn a_payout_always_breaks_down_completely() {
+        for amount in 1..600 {
+            let mut remaining = amount;
+            let mut orbs = 0;
+            while remaining > 0 {
+                let orb = orb_split(remaining);
+                assert!(orb >= 1, "amount {amount} produced a {orb} orb");
+                assert!(
+                    orb <= remaining,
+                    "amount {amount} overdrew: {orb} of {remaining}"
+                );
+                remaining -= orb;
+                orbs += 1;
+                assert!(orbs < 1000, "amount {amount} did not terminate");
+            }
+        }
+    }
+
+    #[test]
+    fn an_experience_bottle_is_three_to_eleven_points() {
+        for amount in 3..=11 {
+            let mut remaining = amount;
+            let mut total = 0;
+            while remaining > 0 {
+                let orb = orb_split(remaining);
+                remaining -= orb;
+                total += orb;
+            }
+            assert_eq!(total, amount);
+        }
+    }
+}
+
 #[cfg(test)]
 mod level_tests {
     use super::{xp_needed_for_level, xp_to_level};

@@ -10,11 +10,10 @@ pub fn encode(x: f64, y: f64, z: f64) -> Encoded {
 
 pub const ARROW_SYNC_TICKS: u32 = 20;
 pub const FISHING_HOOK_SYNC_TICKS: u32 = 5;
-pub const SPLASH_POTION_SYNC_TICKS: u32 = 10;
+pub const THROWN_SYNC_TICKS: u32 = 10;
+pub const ENDER_EYE_SYNC_TICKS: u32 = 4;
 pub const DROPPED_ITEM_SYNC_TICKS: u32 = 20;
-
 pub const FORCED_SYNC_TICKS: u32 = 60;
-
 pub const SYNC_EPSILON: i32 = 4;
 
 pub fn needs_sync(age: u32, interval: u32, last_sent: Encoded, current: Encoded) -> bool {
@@ -52,9 +51,9 @@ mod tests {
     #[test]
     fn nothing_is_sent_between_the_scheduled_ticks() {
         let moved = encode(100.0, 100.0, 100.0);
-        for age in 1..SPLASH_POTION_SYNC_TICKS {
+        for age in 1..THROWN_SYNC_TICKS {
             assert!(
-                !needs_sync(age, SPLASH_POTION_SYNC_TICKS, ORIGIN, moved),
+                !needs_sync(age, THROWN_SYNC_TICKS, ORIGIN, moved),
                 "sent at tick {age}, off schedule"
             );
         }
@@ -64,16 +63,16 @@ mod tests {
     fn a_moving_entity_is_corrected_on_schedule() {
         let moved = encode(10.0, 10.0, 10.0);
         for multiple in 1..6 {
-            let age = SPLASH_POTION_SYNC_TICKS * multiple;
-            assert!(needs_sync(age, SPLASH_POTION_SYNC_TICKS, ORIGIN, moved));
+            let age = THROWN_SYNC_TICKS * multiple;
+            assert!(needs_sync(age, THROWN_SYNC_TICKS, ORIGIN, moved));
         }
     }
 
     #[test]
     fn a_still_entity_is_left_alone_on_its_schedule() {
         assert!(!needs_sync(
-            SPLASH_POTION_SYNC_TICKS,
-            SPLASH_POTION_SYNC_TICKS,
+            THROWN_SYNC_TICKS,
+            THROWN_SYNC_TICKS,
             ORIGIN,
             ORIGIN
         ));
@@ -89,7 +88,7 @@ mod tests {
     fn a_still_entity_is_resynced_once_a_minute_of_ticks() {
         assert!(needs_sync(
             FORCED_SYNC_TICKS,
-            SPLASH_POTION_SYNC_TICKS,
+            THROWN_SYNC_TICKS,
             ORIGIN,
             ORIGIN
         ));
@@ -100,16 +99,16 @@ mod tests {
     fn a_movement_below_a_thirty_second_of_a_block_is_not_worth_a_packet() {
         let nudged = (SYNC_EPSILON - 1, 0, 0);
         assert!(!needs_sync(
-            SPLASH_POTION_SYNC_TICKS,
-            SPLASH_POTION_SYNC_TICKS,
+            THROWN_SYNC_TICKS,
+            THROWN_SYNC_TICKS,
             ORIGIN,
             nudged
         ));
 
         let enough = (SYNC_EPSILON, 0, 0);
         assert!(needs_sync(
-            SPLASH_POTION_SYNC_TICKS,
-            SPLASH_POTION_SYNC_TICKS,
+            THROWN_SYNC_TICKS,
+            THROWN_SYNC_TICKS,
             ORIGIN,
             enough
         ));

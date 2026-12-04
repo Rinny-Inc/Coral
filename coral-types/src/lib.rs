@@ -44,6 +44,8 @@ pub type SavedEffect = (u8, u8, i32);
 pub type EntityStatusBroadcast = (i32, u8);
 pub type MobDeath = (i32, f64, f64, f64, Vec<(i16, u8)>, i32);
 
+pub const SPLASH_POTION_BIT: i16 = 0x4000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolKind {
     Pickaxe,

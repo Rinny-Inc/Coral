@@ -142,6 +142,7 @@ pub enum EntityStatusType {
     DeadAnimation = 3,
     TameFailed = 6,
     TameSuccess = 7,
+    FireworkExplode = 17,
 }
 
 #[derive(Debug)]

@@ -366,22 +366,9 @@ pub(in crate::codec::state::play) async fn use_entity(
                     if is_critical {
                         ctx.channels
                             .anim_tx
-                            .send((state.entity_id, EntityAnimationType::CriticalEffect(false)))
-                            .ok();
-                        ctx.channels
-                            .particle_tx
                             .send((
-                                state.entity_id,
-                                1,
-                                target.x as f32,
-                                target.y as f32 + 1.0,
-                                target.z as f32,
-                                0.3,
-                                0.3,
-                                0.3,
-                                0.0,
-                                8,
-                                [0, 0],
+                                use_entity.target_entity_id,
+                                EntityAnimationType::CriticalEffect(false),
                             ))
                             .ok();
                     }

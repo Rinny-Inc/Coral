@@ -265,15 +265,22 @@ impl PacketOut for BlockBreakAnimation {
 #[derive(Debug)]
 pub struct ItemEntityMetadata {
     pub entity_id: i32,
+    pub index: u8,
     pub item_id: i16,
     pub item_count: u8,
     pub item_damage: i16,
+}
+impl ItemEntityMetadata {
+    /// Index a dropped item and a thrown potion keep their stack in
+    pub const ITEM_INDEX: u8 = 10;
+    /// Index a firework rocket keeps its stack in
+    pub const FIREWORK_INDEX: u8 = 8;
 }
 impl PacketOut for ItemEntityMetadata {
     fn encode(&self, writer: &mut crate::writer::Writer) -> std::io::Result<()> {
         writer.write_varint(0x1C);
         writer.write_varint(self.entity_id);
-        writer.write_byte(0xAA);
+        writer.write_byte((5 << 5) | (self.index & 0x1F));
         writer.write_i16(self.item_id);
         writer.write_byte(self.item_count);
         writer.write_i16(self.item_damage);

@@ -433,7 +433,7 @@ impl PacketOut for SpawnObject {
         writer.write_byte(self.pitch);
         writer.write_byte(self.yaw);
         writer.write_i32(self.data);
-        if self.data != 0 {
+        if self.data > 0 {
             writer.write_i16(self.vx);
             writer.write_i16(self.vy);
             writer.write_i16(self.vz);
