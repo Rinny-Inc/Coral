@@ -6,7 +6,7 @@ use std::{
 
 use coral_protocol::packets::play::{
     ClientSettings, NamedSoundEffect, PlayerAbilities, PluginMessage, ResourcePackStatus,
-    WorldParticles,
+    WorldEffect, WorldParticles,
     block::{
         BlockAction, BlockBreakAnimation, BlockChange, HeldItemChange, ItemEntityMetadata,
         PlayerBlockPlacement, PlayerDig,
@@ -230,6 +230,7 @@ pub async fn play(
     let mut mob_move_rx = channels.mob_move_tx.subscribe();
     let mut mob_attack_rx = channels.mob_attack_tx.subscribe();
     let mut entity_status_rx = channels.entity_status_tx.subscribe();
+    let mut world_effect_rx = channels.world_effect_tx.subscribe();
 
     for mob in mob_registry.all().await {
         send_packet(
@@ -398,15 +399,20 @@ pub async fn play(
                     x, y, z,
                     yaw: yaw.to_byte(), pitch: pitch.to_byte(),
                     data: kind.spawn_data(owner_eid, eid),
-                    vx: (vx * 8000.0) as i16,
-                    vy: (vy * 8000.0) as i16,
-                    vz: (vz * 8000.0) as i16,
+                    vx, vy, vz,
                 }).await;
 
                 if kind.sends_velocity_update() && (vx != 0.0 || vy != 0.0 || vz != 0.0) {
                     send_packet(framed, EntityVelocity {
                         entity_id: eid,
                         vx, vy, vz
+                    }).await;
+                }
+
+                if let Some((index, flags)) = kind.spawn_metadata() {
+                    send_packet(framed, EntityMetadata {
+                        entity_id: eid,
+                        entries: vec![(index, MetadataValue::Byte(flags))]
                     }).await;
                 }
 
@@ -589,9 +595,7 @@ pub async fn play(
                     x, y, z,
                     yaw: 0, pitch: 0,
                     data,
-                    vx: (vx * 8000.0) as i16,
-                    vy: (vy * 8000.0) as i16,
-                    vz: (vz * 8000.0) as i16,
+                    vx, vy, vz,
                 }).await;
 
                 if data <= 0 && (vx != 0.0 || vy != 0.0 || vz != 0.0) {
@@ -957,6 +961,17 @@ pub async fn play(
                     player_registry.update_velocity(&uuid, state.velocity).await;
                 }
             }
+            Ok((effect_id, x, y, z, data)) = world_effect_rx.recv() => {
+                if !state.has_chunk_at_pos(x as f64, z as f64) {
+                    continue;
+                }
+                send_packet(framed, WorldEffect {
+                    effect_id,
+                    x, y, z,
+                    data,
+                    ignore_distance: false
+                }).await;
+            }
             Ok((eid, x, y, z)) = item_rest_rx.recv() => {
                 let (my_x, _, my_z) = state.last_position;
                 if entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
@@ -973,8 +988,6 @@ pub async fn play(
                 if !entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
                     continue;
                 }
-                let v_max = i16::MAX as f64;
-                let v_min = i16::MIN as f64;
                 send_packet(framed, SpawnObject {
                     entity_id: eid,
                     object_type: 2, // itemstack
@@ -982,9 +995,7 @@ pub async fn play(
                     yaw: 0,
                     pitch: 0,
                     data: 1, // non zero to send velocity
-                    vx: (vx * 8000.0).clamp(v_min, v_max) as i16,
-                    vy: (vy * 8000.0).clamp(v_min, v_max) as i16,
-                    vz: (vz * 8000.0).clamp(v_min, v_max) as i16,
+                    vx, vy, vz,
                 }).await;
                 send_packet(framed, ItemEntityMetadata {
                     entity_id: eid,

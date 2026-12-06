@@ -13,6 +13,7 @@ pub struct TileEntityStore {
     by_chunk: HashMap<(i32, i32), HashMap<TilePos, TileEntity>>,
     /// Position of `TileEntity::Furnace` entries for the furnace tick
     furnaces: HashSet<TilePos>,
+    dirty: HashSet<(i32, i32)>,
     len: usize,
 }
 impl TileEntityStore {
@@ -38,7 +39,9 @@ impl TileEntityStore {
     }
 
     pub fn get_mut(&mut self, pos: &TilePos) -> Option<&mut TileEntity> {
-        self.by_chunk.get_mut(&chunk_of(*pos))?.get_mut(pos)
+        let tile = self.by_chunk.get_mut(&chunk_of(*pos))?.get_mut(pos)?;
+        self.dirty.insert(chunk_of(*pos));
+        Some(tile)
     }
 
     pub fn contains(&self, pos: &TilePos) -> bool {
@@ -61,6 +64,7 @@ impl TileEntityStore {
         if previous.is_none() {
             self.len += 1;
         }
+        self.dirty.insert(chunk_of(pos));
         previous
     }
 
@@ -75,6 +79,7 @@ impl TileEntityStore {
             if chunk.is_empty() {
                 self.by_chunk.remove(&chunk_key);
             }
+            self.dirty.insert(chunk_key);
         }
         removed
     }
@@ -107,6 +112,14 @@ impl TileEntityStore {
 
     pub fn furnace_count(&self) -> usize {
         self.furnaces.len()
+    }
+
+    pub fn take_dirty(&mut self) -> Vec<(i32, i32)> {
+        self.dirty.drain().collect()
+    }
+
+    pub fn dirty_chunks(&self) -> impl Iterator<Item = (i32, i32)> {
+        self.dirty.iter().copied()
     }
 }
 
@@ -293,5 +306,100 @@ mod tests {
             "the origin chunk still holds exactly one tile"
         );
         assert_eq!(store.chunk_count(), 20_000);
+    }
+
+    #[test]
+    fn an_insert_flags_the_chunk() {
+        let mut store = TileEntityStore::new();
+        store.insert((3, 64, 5), sign("hello"));
+        assert_eq!(store.take_dirty(), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn a_mutable_borrow_flags_the_chunk() {
+        let mut store = TileEntityStore::new();
+        store.insert((20, 64, 36), sign("hello"));
+        store.take_dirty();
+
+        assert!(store.get_mut(&(20, 64, 36)).is_some());
+        assert_eq!(store.take_dirty(), vec![(1, 2)]);
+    }
+
+    #[test]
+    fn a_read_does_not_flag_the_chunk() {
+        let mut store = TileEntityStore::new();
+        store.insert((3, 64, 5), sign("hello"));
+        store.take_dirty();
+
+        assert!(store.get(&(3, 64, 5)).is_some());
+        assert!(store.contains(&(3, 64, 5)));
+        assert_eq!(store.in_chunk(0, 0).count(), 1);
+        assert_eq!(store.iter().count(), 1);
+        assert!(store.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn a_borrow_of_a_missing_tile_flags_nothing() {
+        let mut store = TileEntityStore::new();
+
+        assert!(store.get_mut(&(3, 64, 5)).is_none());
+        assert!(store.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn a_removal_flags_the_chunk_it_emptied() {
+        let mut store = TileEntityStore::new();
+        store.insert((3, 64, 5), sign("hello"));
+        store.take_dirty();
+
+        assert!(store.remove(&(3, 64, 5)).is_some());
+        assert_eq!(store.chunk_count(), 0);
+        assert_eq!(store.take_dirty(), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn a_removal_that_removed_nothing_flags_nothing() {
+        let mut store = TileEntityStore::new();
+        store.insert((3, 64, 5), sign("hello"));
+        store.take_dirty();
+
+        assert!(store.remove(&(3, 64, 9)).is_none());
+        assert!(store.remove(&(300, 64, 900)).is_none());
+        assert!(store.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn get_or_insert_flags_the_chunk_either_way() {
+        let mut store = TileEntityStore::new();
+
+        store.get_or_insert((3, 64, 5), sign("fresh"));
+        assert_eq!(store.take_dirty(), vec![(0, 0)]);
+
+        store.get_or_insert((3, 64, 5), sign("ignored"));
+        assert_eq!(store.take_dirty(), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn changed_chunks_accumulate_until_taken() {
+        let mut store = TileEntityStore::new();
+        store.insert((3, 64, 5), sign("a"));
+        store.insert((-1, 64, -1), sign("b"));
+        store.insert((20, 64, 5), sign("c"));
+
+        let mut dirty = store.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(dirty, vec![(-1, -1), (0, 0), (1, 0)]);
+
+        assert!(store.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn taking_does_not_lose_a_change_made_after_it() {
+        let mut store = TileEntityStore::new();
+        store.insert((3, 64, 5), sign("a"));
+        assert_eq!(store.take_dirty(), vec![(0, 0)]);
+
+        store.insert((4, 64, 5), sign("b"));
+        assert_eq!(store.dirty_chunks().collect::<Vec<_>>(), vec![(0, 0)]);
     }
 }

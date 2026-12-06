@@ -1,3 +1,4 @@
+use coral_protocol::packets::play::{entity::TileEntity, inventory::ItemStack};
 use coral_types::ids::items;
 
 // TODO: in the future make a MeltingBlock trait and add it to blocks definitions <- do I really want that???
@@ -48,6 +49,39 @@ pub fn fuel_burn_ticks(item_id: i16) -> Option<i16> {
         items::SAPLING => 100,
         _ => return None,
     })
+}
+
+pub fn can_smelt_into(input: Option<&ItemStack>, output: Option<&ItemStack>) -> bool {
+    input
+        .and_then(|i| smelt_result(i.item_id, i.metadata))
+        .map(|(rid, rmeta)| match output {
+            None => true,
+            Some(o) => o.item_id == rid && o.metadata == rmeta && o.count < 64,
+        })
+        .unwrap_or(false)
+}
+
+pub fn furnace_needs_tick(tile: &TileEntity) -> bool {
+    let TileEntity::Furnace {
+        input,
+        fuel,
+        output,
+        burn_ticks,
+        cook_ticks,
+        ..
+    } = tile
+    else {
+        return false;
+    };
+    if *burn_ticks > 0 || *cook_ticks > 0 {
+        return true;
+    }
+
+    can_smelt_into(input.as_ref(), output.as_ref())
+        && fuel
+            .as_ref()
+            .and_then(|f| fuel_burn_ticks(f.item_id))
+            .is_some()
 }
 
 pub fn fuel_residue(item_id: i16) -> Option<i16> {
@@ -182,5 +216,146 @@ mod tests {
     fn only_a_lava_bucket_leaves_something_behind() {
         assert_eq!(fuel_residue(items::LAVA_BUCKET), Some(items::BUCKET));
         assert_eq!(fuel_residue(items::COAL), None);
+    }
+
+    mod needs_tick {
+        use super::*;
+
+        fn stack(item_id: i16, count: u8, metadata: i16) -> ItemStack {
+            ItemStack {
+                item_id,
+                count,
+                metadata,
+                durability: 0,
+                nbt: None,
+            }
+        }
+
+        fn furnace(
+            input: Option<ItemStack>,
+            fuel: Option<ItemStack>,
+            output: Option<ItemStack>,
+            burn_ticks: i16,
+            cook_ticks: i16,
+        ) -> TileEntity {
+            TileEntity::Furnace {
+                input,
+                fuel,
+                output,
+                burn_ticks,
+                burn_ticks_total: burn_ticks,
+                cook_ticks,
+                viewers: 0,
+            }
+        }
+
+        #[test]
+        fn an_empty_furnace_is_idle() {
+            assert!(!furnace_needs_tick(&furnace(None, None, None, 0, 0)));
+        }
+
+        #[test]
+        fn fuel_with_nothing_to_cook_is_idle() {
+            let f = furnace(None, Some(stack(items::COAL, 64, 0)), None, 0, 0);
+            assert!(!furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn an_input_with_no_fuel_is_idle() {
+            let f = furnace(Some(stack(items::IRON_ORE, 1, 0)), None, None, 0, 0);
+            assert!(!furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn an_unsmeltable_input_with_fuel_is_idle() {
+            let f = furnace(
+                Some(stack(items::DIAMOND, 1, 0)),
+                Some(stack(items::COAL, 1, 0)),
+                None,
+                0,
+                0,
+            );
+            assert!(!furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn an_unburnable_fuel_slot_is_idle() {
+            let f = furnace(
+                Some(stack(items::IRON_ORE, 1, 0)),
+                Some(stack(items::DIAMOND, 1, 0)),
+                None,
+                0,
+                0,
+            );
+            assert!(!furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn a_full_output_stack_is_idle() {
+            let f = furnace(
+                Some(stack(items::IRON_ORE, 1, 0)),
+                Some(stack(items::COAL, 1, 0)),
+                Some(stack(items::IRON_INGOT, 64, 0)),
+                0,
+                0,
+            );
+            assert!(!furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn a_wrong_output_item_is_idle() {
+            let f = furnace(
+                Some(stack(items::IRON_ORE, 1, 0)),
+                Some(stack(items::COAL, 1, 0)),
+                Some(stack(items::GOLD_INGOT, 1, 0)),
+                0,
+                0,
+            );
+            assert!(!furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn a_cold_furnace_about_to_light_needs_a_tick() {
+            let f = furnace(
+                Some(stack(items::IRON_ORE, 1, 0)),
+                Some(stack(items::COAL, 1, 0)),
+                None,
+                0,
+                0,
+            );
+            assert!(furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn a_partial_output_stack_still_accepts_more() {
+            let f = furnace(
+                Some(stack(items::IRON_ORE, 1, 0)),
+                Some(stack(items::COAL, 1, 0)),
+                Some(stack(items::IRON_INGOT, 63, 0)),
+                0,
+                0,
+            );
+            assert!(furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn a_burning_furnace_needs_a_tick_even_with_nothing_to_cook() {
+            let f = furnace(None, None, None, 400, 0);
+            assert!(furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn progress_left_to_unwind_needs_a_tick() {
+            let f = furnace(None, None, None, 0, 40);
+            assert!(furnace_needs_tick(&f));
+        }
+
+        #[test]
+        fn anything_that_is_not_a_furnace_is_idle() {
+            let sign = TileEntity::Sign {
+                lines: [String::new(), String::new(), String::new(), String::new()],
+            };
+            assert!(!furnace_needs_tick(&sign));
+        }
     }
 }

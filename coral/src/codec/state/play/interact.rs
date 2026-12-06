@@ -34,6 +34,7 @@ use coral_world::{
     blocks::{
         Block,
         fluid::{Fluid, FluidKind, is_replaceable, occludes_ray},
+        hinge::{hinge_toggle, is_hinged, is_redstone_only},
     },
     world::World,
 };
@@ -101,7 +102,7 @@ async fn spawn_projectile(
     let proj = Projectile {
         entity_id: eid,
         owner_entity_id: state.entity_id,
-        kind: kind.clone(),
+        kind,
         x,
         y,
         z,
@@ -599,6 +600,68 @@ pub async fn try_with_block(
                 &channels.sound_tx,
             )
             .await;
+        }
+        id if is_hinged(id) => {
+            if state.is_sneaking && place.held_item_id > 0 {
+                return false;
+            }
+            if is_redstone_only(id) {
+                return true;
+            }
+            let below = if place.y > 0 {
+                let b = world.get(place.x, place.y, place.z).await;
+                Some((b.id, b.metadata))
+            } else {
+                None
+            };
+            let yaw = player_registry
+                .get(&state.uuid)
+                .await
+                .map(|p| p.yaw)
+                .unwrap_or(0.0);
+
+            let Some(toggle) = hinge_toggle(
+                id,
+                clicked.metadata,
+                place.x,
+                place.y as i32,
+                place.z,
+                below,
+                yaw,
+            ) else {
+                return false;
+            };
+
+            world
+                .set(
+                    toggle.x,
+                    toggle.y as u8,
+                    toggle.z,
+                    Block::new(id, toggle.metadata),
+                )
+                .await;
+            channels
+                .block_tx
+                .send((toggle.x, toggle.y, toggle.z, id as i32, toggle.metadata))
+                .ok();
+
+            let sound = if toggle.open {
+                "random.door_open"
+            } else {
+                "random.door_close"
+            };
+            channels
+                .sound_tx
+                .send((
+                    sound,
+                    toggle.x as f64 + 0.5,
+                    toggle.y as f64 + 0.5,
+                    toggle.z as f64 + 0.5,
+                    1.0,
+                    (rand::rng().random_range(0.9f32..1.0) * 63.0) as u8,
+                ))
+                .ok();
+            true
         }
         blocks::CRAFTING_TABLE => {
             if !(state.is_sneaking && place.held_item_id > 0) {

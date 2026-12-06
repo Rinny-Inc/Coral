@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum EffectKind {
     Speed = 1,
@@ -100,7 +100,7 @@ mod id_tests {
             EffectKind::Saturation,
         ] {
             let id = kind.id();
-            assert_eq!(EffectKind::from_id(id), Some(kind.clone()), "id {id}");
+            assert_eq!(EffectKind::from_id(id), Some(kind), "id {id}");
         }
     }
 

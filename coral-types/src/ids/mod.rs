@@ -45,6 +45,7 @@ macro_rules! item_ids {
 }
 
 pub mod blocks;
+pub mod effects;
 pub mod items;
 pub mod particles;
 

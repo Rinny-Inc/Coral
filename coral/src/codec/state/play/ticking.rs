@@ -467,7 +467,7 @@ async fn tick_effects(
     for effect in state.active_effects.iter_mut() {
         effect.remaining_ticks -= 1;
         if effect.remaining_ticks <= 0 {
-            expired.push(effect.kind.clone());
+            expired.push(effect.kind);
             continue;
         }
 
@@ -537,7 +537,7 @@ async fn tick_effects(
     }
 
     for kind in expired {
-        remove_effect(framed, state, kind.clone(), player_registry).await;
+        remove_effect(framed, state, kind, player_registry).await;
         if kind == EffectKind::Absorption {
             state.absorption_hp = 0.0;
         }

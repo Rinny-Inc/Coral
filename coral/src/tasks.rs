@@ -36,15 +36,15 @@ use coral_server::{
     player::registry::{PlayerRegistry, next_entity_id},
     projectile::{
         self, ARROW_GROUND_LIFETIME_TICKS, ENDER_EYE_DROP_IN_FIVE, Flight, LARGE_FIREBALL_POWER,
-        Projectile, ProjectileKind, advance,
+        Projectile, ProjectileKind, advance, arrow_base_damage, arrow_critical_bonus_range,
     },
-    smelting::{fuel_burn_ticks, fuel_residue, smelt_result},
+    smelting::{can_smelt_into, fuel_burn_ticks, fuel_residue, furnace_needs_tick, smelt_result},
     tile_entities::TileEntityStore,
 };
 use coral_types::{
     DespawnEntity, ExplosionEvent, GameMode, dist_sq3, dist3,
     ext::TicksExt,
-    ids::{blocks, items, particles},
+    ids::{blocks, effects as effects_ids, items, particles},
 };
 use coral_world::{
     anvil::tile_entity_to_nbt,
@@ -69,6 +69,7 @@ use crate::{
 const SPLASH_RADIUS: f64 = 4.0;
 const ARROW_SCAN_RADIUS: f64 = 2.0;
 const ORB_PICKUP_RADIUS: f64 = 1.0;
+const ARROW_HIT_MARGIN: f64 = 0.3;
 
 /// Why the server is stopping
 #[derive(PartialEq)]
@@ -111,10 +112,7 @@ pub fn spawn_shutdown_task(
         }
         tracing::info!("Saving world..");
 
-        let tile_entities_by_chunk: HashMap<(i32, i32), Vec<NbtTag>> = {
-            let all_tiles = tile_entities.read().await;
-            tile_entity_nbt_by_chunk(&all_tiles)
-        };
+        let tile_entities_by_chunk = prepare_tile_entity_save(&world, &tile_entities).await;
         world.save(&world_dir, &tile_entities_by_chunk).await;
         match stop {
             Stop::Exit => {
@@ -127,6 +125,23 @@ pub fn spawn_shutdown_task(
             }
         }
     });
+}
+
+async fn prepare_tile_entity_save(
+    world: &World,
+    tile_entities: &RwLock<TileEntityStore>,
+) -> HashMap<(i32, i32), Vec<NbtTag>> {
+    let (by_chunk, changed) = {
+        let mut all_tiles = tile_entities.write().await;
+        let by_chunk = tile_entity_nbt_by_chunk(&all_tiles);
+        let changed = all_tiles.take_dirty();
+        (by_chunk, changed)
+    };
+    for (cx, cz) in changed {
+        world.blocks.mark_chunk_dirty(cx, cz).await;
+    }
+
+    by_chunk
 }
 
 fn tile_entity_nbt_by_chunk(store: &TileEntityStore) -> HashMap<(i32, i32), Vec<NbtTag>> {
@@ -362,10 +377,7 @@ pub fn spawn_world_save_task(
         let mut interval = interval(Duration::from_secs(auto_save_interval));
         loop {
             interval.tick().await;
-            let tile_entities_by_chunk: HashMap<(i32, i32), Vec<NbtTag>> = {
-                let all_tiles = tile_entities.read().await;
-                tile_entity_nbt_by_chunk(&all_tiles)
-            };
+            let tile_entities_by_chunk = prepare_tile_entity_save(&world, &tile_entities).await;
             world.save(&world_dir, &tile_entities_by_chunk).await;
             tracing::info!("[World] Auto-Saved.");
         }
@@ -415,6 +427,7 @@ pub fn spawn_projectile_task(
                 explosions,
                 fires,
                 impact_particles,
+                world_effects,
             ) = {
                 let mut list = projectiles.write().await;
                 let mut to_remove = vec![];
@@ -427,6 +440,7 @@ pub fn spawn_projectile_task(
                 let mut explosions: Vec<(f64, f64, f64)> = vec![];
                 let mut fires: Vec<(i32, i32, i32)> = vec![];
                 let mut impact_particles: Vec<(i32, f64, f64, f64, f32, i32, [i32; 2])> = vec![];
+                let mut world_effects: Vec<(i32, f64, f64, f64, i32)> = vec![];
 
                 for proj in list.iter_mut() {
                     proj.ticks_alive += 1;
@@ -439,7 +453,7 @@ pub fn spawn_projectile_task(
                         }
                         continue;
                     }
-
+                    let stepped_from = (proj.x, proj.y, proj.z);
                     let next = advance(
                         &proj.kind,
                         Flight {
@@ -465,6 +479,14 @@ pub fn spawn_projectile_task(
                             ProjectileKind::EnderEye { .. } => {
                                 if rand::rng().random_range(0..5) < ENDER_EYE_DROP_IN_FIVE {
                                     eye_drops.push((proj.x, proj.y, proj.z));
+                                } else {
+                                    world_effects.push((
+                                        effects_ids::ENDER_EYE_SHATTER,
+                                        proj.x,
+                                        proj.y,
+                                        proj.z,
+                                        0,
+                                    ));
                                 }
                                 to_remove.push(proj.entity_id);
                             }
@@ -488,11 +510,12 @@ pub fn spawn_projectile_task(
                         && (0..255).contains(&by);
 
                     if hit_block {
+                        let (ix, iy, iz) = stepped_from;
                         match proj.kind {
-                            ProjectileKind::Arrow => {
-                                proj.x -= proj.vx;
-                                proj.y -= proj.vy;
-                                proj.z -= proj.vz;
+                            ProjectileKind::Arrow { .. } => {
+                                proj.x = ix;
+                                proj.y = iy;
+                                proj.z = iz;
                                 let (yaw, pitch) = projectile::rotation(proj.vx, proj.vy, proj.vz);
 
                                 proj.vx = 0.0;
@@ -509,7 +532,7 @@ pub fn spawn_projectile_task(
                             }
                             ProjectileKind::Fireball { large, .. } => {
                                 if large {
-                                    explosions.push((proj.x, proj.y, proj.z));
+                                    explosions.push((ix, iy, iz));
                                 } else {
                                     fires.push((bx, by, bz));
                                 }
@@ -525,23 +548,24 @@ pub fn spawn_projectile_task(
                                     }
                                     _ => (particles::SNOWBALL, [0, 0]),
                                 };
-                                impact_particles.push((id, proj.x, proj.y, proj.z, 0.0, 8, extra));
+                                impact_particles.push((id, ix, iy, iz, 0.0, 8, extra));
                                 to_remove.push(proj.entity_id);
                             }
                             ProjectileKind::EnderPearl => {
                                 impact_particles.push((
                                     particles::PORTAL,
-                                    proj.x,
-                                    proj.y,
-                                    proj.z,
+                                    ix,
+                                    iy,
+                                    iz,
                                     1.0,
                                     32,
                                     [0, 0],
                                 ));
-                                pearl_landing.push((proj.owner_entity_id, proj.x, proj.y, proj.z));
+                                pearl_landing.push((proj.owner_entity_id, ix, iy, iz));
                                 to_remove.push(proj.entity_id);
                             }
                             ProjectileKind::ExperienceBottle => {
+                                world_effects.push((effects_ids::POTION_SMASH, ix, iy, iz, 0));
                                 let mut remaining = {
                                     let mut rng = rand::rng();
                                     3 + rng.random_range(0..5) + rng.random_range(0..5)
@@ -549,17 +573,21 @@ pub fn spawn_projectile_task(
                                 while remaining > 0 {
                                     let orb = orb_split(remaining);
                                     remaining -= orb;
-                                    xp_drops.push((proj.x, proj.y, proj.z, orb));
+                                    xp_drops.push((ix, iy, iz, orb));
                                 }
                                 to_remove.push(proj.entity_id);
                             }
                             ProjectileKind::SplashPotion(meta) => {
+                                world_effects.push((
+                                    effects_ids::POTION_SMASH,
+                                    ix,
+                                    iy,
+                                    iz,
+                                    meta as i32,
+                                ));
                                 let effects = coral_server::items::potions::potion_effects(meta);
-                                for target in
-                                    positions.candidates_near(proj.x, proj.z, SPLASH_RADIUS)
-                                {
-                                    let dist =
-                                        dist3(target.x, target.y, target.z, proj.x, proj.y, proj.z);
+                                for target in positions.candidates_near(ix, iz, SPLASH_RADIUS) {
+                                    let dist = dist3(target.x, target.y, target.z, ix, iy, iz);
 
                                     if dist <= SPLASH_RADIUS {
                                         let potency = 1.0 - (dist / 4.0);
@@ -571,7 +599,7 @@ pub fn spawn_projectile_task(
                                             }
                                             splash_effects.push((
                                                 target.uuid,
-                                                pe.kind.clone() as u8,
+                                                pe.kind as u8,
                                                 pe.amplifier,
                                                 scaled_duration,
                                             ));
@@ -584,7 +612,7 @@ pub fn spawn_projectile_task(
                         continue;
                     }
 
-                    if proj.kind == ProjectileKind::Arrow {
+                    if matches!(proj.kind, ProjectileKind::Arrow { .. }) {
                         for target in positions.candidates_near(proj.x, proj.z, ARROW_SCAN_RADIUS) {
                             if target.is_dead {
                                 continue;
@@ -599,8 +627,14 @@ pub fn spawn_projectile_task(
                                 continue;
                             }
 
-                            if dist_sq3(target.x, target.y, target.z, proj.x, proj.y, proj.z) < 0.64
-                            {
+                            if EntityBounds::player(target.is_sneaking).intercepts_path(
+                                target.x,
+                                target.y,
+                                target.z,
+                                ARROW_HIT_MARGIN,
+                                stepped_from,
+                                (proj.x, proj.y, proj.z),
+                            ) {
                                 let Some(hit) =
                                     player_registry.get_by_entity_id(target.entity_id).await
                                 else {
@@ -608,7 +642,12 @@ pub fn spawn_projectile_task(
                                 };
                                 let speed =
                                     (proj.vx.powi(2) + proj.vy.powi(2) + proj.vz.powi(2)).sqrt();
-                                let damage = (speed * 3.0).clamp(2.0, 10.0) as f32;
+                                let mut damage = arrow_base_damage(speed);
+                                if proj.kind.is_critical() {
+                                    damage += rand::rng()
+                                        .random_range(0..arrow_critical_bonus_range(damage));
+                                }
+                                let damage = damage as f32;
                                 let new_health = (hit.health - damage).max(0.0);
 
                                 player_registry
@@ -663,6 +702,7 @@ pub fn spawn_projectile_task(
                     explosions,
                     fires,
                     impact_particles,
+                    world_effects,
                 )
             };
 
@@ -692,6 +732,18 @@ pub fn spawn_projectile_task(
                         thrower.food,
                         thrower.food_saturation,
                         owner_eid,
+                    ))
+                    .ok();
+            }
+            for (effect_id, x, y, z, data) in world_effects {
+                channels
+                    .world_effect_tx
+                    .send((
+                        effect_id,
+                        x.floor() as i32,
+                        y.floor().clamp(0.0, 255.0) as u8,
+                        z.floor() as i32,
+                        data,
                     ))
                     .ok();
             }
@@ -859,7 +911,10 @@ pub fn spawn_furnace_task(
 
             let position: Vec<(i32, i32, i32)> = {
                 let storage = tile_entities.read().await;
-                storage.furnace_positions().collect()
+                storage
+                    .furnace_positions()
+                    .filter(|pos| storage.get(pos).is_some_and(furnace_needs_tick))
+                    .collect()
             };
 
             if position.is_empty() {
@@ -886,14 +941,7 @@ pub fn spawn_furnace_task(
 
                 let was_burning = *burn_ticks > 0;
 
-                let can_smelt = input
-                    .as_ref()
-                    .and_then(|i| smelt_result(i.item_id, i.metadata))
-                    .map(|(rid, rmeta)| match output {
-                        None => true,
-                        Some(o) => o.item_id == rid && o.metadata == rmeta && o.count < 64,
-                    })
-                    .unwrap_or(false);
+                let can_smelt = can_smelt_into(input.as_ref(), output.as_ref());
                 if *burn_ticks == 0
                     && can_smelt
                     && let Some(f) = fuel

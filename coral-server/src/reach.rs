@@ -39,7 +39,7 @@ pub fn can_reach_block(
 
     let eye = (
         feet.0,
-        feet.1 + EntityBounds::player(sneaking).height,
+        feet.1 + EntityBounds::player_eye_height(sneaking, false),
         feet.2,
     );
     let limit = block_reach_limit(gamemode);
@@ -87,7 +87,11 @@ mod tests {
     #[test]
     fn range_is_measured_to_the_near_face_not_the_centre() {
         let feet = standing_at(0.5, 64.0, 0.5);
-        let eye = (0.5, 64.0 + EntityBounds::player(false).height, 0.5);
+        let eye = (
+            0.5,
+            64.0 + EntityBounds::player_eye_height(false, false),
+            0.5,
+        );
         let limit = block_reach_limit(GameMode::Survival);
 
         let (bx, by, bz) = (6, 65, 0);
@@ -129,7 +133,11 @@ mod tests {
 
         let feet = standing_at(1.2, 64.0, 0.5);
         let gap = dist_sq_to_block(
-            (1.2, 64.0 + EntityBounds::player(false).height, 0.5),
+            (
+                1.2,
+                64.0 + EntityBounds::player_eye_height(false, false),
+                0.5,
+            ),
             7,
             65,
             0,
@@ -147,16 +155,27 @@ mod tests {
 
     #[test]
     fn sneaking_lowers_the_measuring_point() {
-        assert!(EntityBounds::player(true).height < EntityBounds::player(false).height);
+        assert!(
+            EntityBounds::player_eye_height(true, false)
+                < EntityBounds::player_eye_height(false, false)
+        );
 
         let standing = dist_sq_to_block(
-            (0.5, 64.0 + EntityBounds::player(false).height, 0.5),
+            (
+                0.5,
+                64.0 + EntityBounds::player_eye_height(false, false),
+                0.5,
+            ),
             5,
             60,
             0,
         );
         let sneaking = dist_sq_to_block(
-            (0.5, 64.0 + EntityBounds::player(true).height, 0.5),
+            (
+                0.5,
+                64.0 + EntityBounds::player_eye_height(true, false),
+                0.5,
+            ),
             5,
             60,
             0,
@@ -192,7 +211,11 @@ mod tests {
         let limit = block_reach_limit(GameMode::Survival);
 
         for (bx, bz) in [(4, 4), (5, 5), (-4, 4), (4, -4)] {
-            let eye = (0.5, 64.0 + EntityBounds::player(false).height, 0.5);
+            let eye = (
+                0.5,
+                64.0 + EntityBounds::player_eye_height(false, false),
+                0.5,
+            );
             let d = dist_sq_to_block(eye, bx, 65, bz).sqrt();
             assert_eq!(
                 can_reach_block(feet, false, GameMode::Survival, bx, 65, bz),

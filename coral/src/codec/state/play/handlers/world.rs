@@ -11,7 +11,7 @@ use coral_server::{
     items::{drop_physics::break_drop_velocity, drops::block_drop},
     mining::{break_time_ticks, can_harvest},
     player::registry::next_entity_id,
-    projectile::{Projectile, ProjectileKind},
+    projectile::{Projectile, ProjectileKind, throw_origin},
     reach,
 };
 use coral_types::GameMode;
@@ -379,13 +379,22 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
             let speed = power as f64 * 3.0;
             let arrow_eid = next_entity_id();
 
+            let arrow_origin = throw_origin(
+                p.x,
+                p.y + EntityBounds::player_eye_height(p.is_sneaking, p.is_sleeping),
+                p.z,
+                p.yaw,
+            );
+
             let proj = Projectile {
                 entity_id: arrow_eid,
                 owner_entity_id: state.entity_id,
-                kind: ProjectileKind::Arrow,
-                x: p.x,
-                y: p.y + EntityBounds::player(p.is_sneaking).height,
-                z: p.z,
+                kind: ProjectileKind::Arrow {
+                    critical: power >= 1.0,
+                },
+                x: arrow_origin.0,
+                y: arrow_origin.1,
+                z: arrow_origin.2,
                 vx: dx * speed + state.velocity.0,
                 vy: dy * speed + state.velocity.1.max(0.0),
                 vz: dz * speed + state.velocity.2,
@@ -400,7 +409,9 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
                 .send((
                     arrow_eid,
                     state.entity_id,
-                    ProjectileKind::Arrow,
+                    ProjectileKind::Arrow {
+                        critical: power >= 1.0,
+                    },
                     proj.x,
                     proj.y,
                     proj.z,

@@ -520,7 +520,7 @@ impl PlayerState {
 
     async fn is_head_in_water(&self, world: &Arc<World>) -> bool {
         let (x, y, z) = self.last_position;
-        let eye = y + EntityBounds::player(self.is_sneaking).height;
+        let eye = y + EntityBounds::player_eye_height(self.is_sneaking, self.is_sleeping);
         let by = eye.floor() as i32;
         if !(0..=255).contains(&by) {
             return false;

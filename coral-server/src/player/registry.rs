@@ -44,6 +44,7 @@ pub struct NearbyPlayer {
     pub y: f64,
     pub z: f64,
     pub is_dead: bool,
+    pub is_sneaking: bool,
 }
 impl From<&Player> for NearbyPlayer {
     fn from(p: &Player) -> Self {
@@ -54,6 +55,7 @@ impl From<&Player> for NearbyPlayer {
             y: p.y,
             z: p.z,
             is_dead: p.is_dead,
+            is_sneaking: p.is_sneaking,
         }
     }
 }

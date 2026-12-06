@@ -28,7 +28,7 @@ use coral_types::{
     FallingMove, FallingSpawn, GamemodeUpdate, ItemDrop, ItemPickup, ItemRest, KickRequest,
     MobAttackBroadcast, MobDeath, MobMoveBroadcast, MobSpawnBroadcast, ParticleEffect, PingUpdate,
     PrivateMessage, ProjectileMove, SignUpdate, SoundEffect, SplashEffect, TeleportRequest,
-    TimeUpdate, TntPrime, XpOrbMove, XpOrbSpawn, XpPickup,
+    TimeUpdate, TntPrime, WorldEffectEvent, XpOrbMove, XpOrbSpawn, XpPickup,
 };
 use coral_world::{spawn::SpawnPos, weather::WeatherState};
 use tokio::sync::{
@@ -91,6 +91,7 @@ pub struct Channels {
     pub mob_attack_tx: Arc<Sender<MobAttackBroadcast>>,
     pub mob_death_tx: Arc<Sender<MobDeath>>,
     pub entity_status_tx: Arc<Sender<EntityStatusBroadcast>>,
+    pub world_effect_tx: Arc<Sender<WorldEffectEvent>>,
 }
 impl Channels {
     pub fn new() -> Self {
@@ -143,6 +144,7 @@ impl Channels {
             mob_attack_tx: Arc::new(channel::<MobAttackBroadcast>(256).0),
             mob_death_tx: Arc::new(channel::<MobDeath>(256).0),
             entity_status_tx: Arc::new(channel::<EntityStatusBroadcast>(256).0),
+            world_effect_tx: Arc::new(channel::<WorldEffectEvent>(1000).0),
         }
     }
 }

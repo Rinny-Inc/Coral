@@ -189,6 +189,26 @@ impl PacketOut for NamedSoundEffect {
 }
 
 #[derive(Debug)]
+pub struct WorldEffect {
+    pub effect_id: i32,
+    pub x: i32,
+    pub y: u8,
+    pub z: i32,
+    pub data: i32,
+    pub ignore_distance: bool,
+}
+impl PacketOut for WorldEffect {
+    fn encode(&self, writer: &mut crate::writer::Writer) -> std::io::Result<()> {
+        writer.write_varint(0x28);
+        writer.write_i32(self.effect_id);
+        writer.write_block_position(BlockPosition::new(self.x, self.y, self.z));
+        writer.write_i32(self.data);
+        writer.write_bool(self.ignore_distance);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 pub struct WorldParticles {
     pub particle_id: i32,
     pub long_distance: bool,

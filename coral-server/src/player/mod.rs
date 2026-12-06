@@ -113,7 +113,7 @@ impl Player {
     }
 
     pub fn get_head_position(&self) -> (f64, f64, f64) {
-        let eye_height = EntityBounds::player(self.is_sneaking).height;
+        let eye_height = EntityBounds::player_eye_height(self.is_sneaking, self.is_sleeping);
         (self.x, self.y + eye_height, self.z)
     }
 

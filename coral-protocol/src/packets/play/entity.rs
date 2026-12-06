@@ -417,9 +417,9 @@ pub struct SpawnObject {
     pub yaw: u8,
     pub pitch: u8,
     pub data: i32,
-    pub vx: i16,
-    pub vy: i16,
-    pub vz: i16,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
 }
 
 impl PacketOut for SpawnObject {
@@ -434,9 +434,11 @@ impl PacketOut for SpawnObject {
         writer.write_byte(self.yaw);
         writer.write_i32(self.data);
         if self.data > 0 {
-            writer.write_i16(self.vx);
-            writer.write_i16(self.vy);
-            writer.write_i16(self.vz);
+            let min = i16::MIN as f64;
+            let max = i16::MAX as f64;
+            writer.write_i16((self.vx * 8000.0).clamp(min, max) as i16);
+            writer.write_i16((self.vy * 8000.0).clamp(min, max) as i16);
+            writer.write_i16((self.vz * 8000.0).clamp(min, max) as i16);
         }
         Ok(())
     }

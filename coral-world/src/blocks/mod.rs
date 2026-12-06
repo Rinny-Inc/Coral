@@ -17,6 +17,7 @@ use tokio::sync::RwLock;
 
 pub mod definitions;
 pub mod fluid;
+pub mod hinge;
 pub mod registry;
 
 pub type ChunkEdits = HashMap<(i32, u8, i32), Block>;
@@ -336,6 +337,11 @@ impl WorldBlocks {
             .insert((x, y, z), block);
         self.dirty_chunks.write().await.insert((cx, cz));
         self.decoded_cache.write().await.remove(&(cx, cz));
+    }
+
+    pub async fn mark_chunk_dirty(&self, cx: i32, cz: i32) {
+        self.get_chunk_nbt(cx, cz).await;
+        self.dirty_chunks.write().await.insert((cx, cz));
     }
 
     pub async fn evict_stale_chunks(&self, max_age: Duration) {
@@ -700,6 +706,18 @@ pub fn placement_metadata(
             BlockFace::East => 5,
             BlockFace::South => 3,
             _ => 4,
+        },
+
+        blocks::FENCE_GATE
+        | blocks::SPRUCE_FENCE_GATE
+        | blocks::BIRCH_FENCE_GATE
+        | blocks::JUNGLE_FENCE_GATE
+        | blocks::DARK_OAK_FENCE_GATE
+        | blocks::ACACIA_FENCE_GATE => match yaw_to_facing(yaw) {
+            BlockFace::North => 0,
+            BlockFace::East => 1,
+            BlockFace::South => 2,
+            _ => 3,
         },
 
         blocks::PUMPKIN | blocks::LIT_PUMPKIN => match yaw_to_facing(yaw) {

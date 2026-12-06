@@ -42,9 +42,11 @@ pub struct Projectile {
     pub ticks_in_ground: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub enum ProjectileKind {
-    Arrow,
+    Arrow {
+        critical: bool,
+    },
     FishingHook,
     SplashPotion(i16),
     Snowball,
@@ -63,9 +65,13 @@ pub enum ProjectileKind {
     },
 }
 impl ProjectileKind {
+    pub const ARROW_FLAGS_INDEX: u8 = 16;
+    pub const ARROW_CRITICAL_BIT: u8 = 0x1;
+    pub const ARROW_BASE_DAMAGE: f64 = 2.0;
+
     pub fn entity_id(&self) -> u8 {
         match self {
-            Self::Arrow => 60,
+            Self::Arrow { .. } => 60,
             Self::FishingHook => 90,
             Self::SplashPotion(_) => 73,
             Self::Snowball => 61,
@@ -77,6 +83,19 @@ impl ProjectileKind {
             Self::EnderEye { .. } => 72,
             Self::Firework { .. } => 76,
         }
+    }
+
+    pub fn spawn_metadata(&self) -> Option<(u8, u8)> {
+        match self {
+            Self::Arrow { critical: true } => {
+                Some((Self::ARROW_FLAGS_INDEX, Self::ARROW_CRITICAL_BIT))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_critical(&self) -> bool {
+        matches!(self, Self::Arrow { critical: true })
     }
 
     pub fn sends_velocity_update(&self) -> bool {
@@ -107,7 +126,7 @@ impl ProjectileKind {
 
     pub fn sync_ticks(&self) -> u32 {
         match self {
-            Self::Arrow => ARROW_SYNC_TICKS,
+            Self::Arrow { .. } => ARROW_SYNC_TICKS,
             Self::FishingHook => FISHING_HOOK_SYNC_TICKS,
             Self::EnderEye { .. } => ENDER_EYE_SYNC_TICKS,
             _ => THROWN_SYNC_TICKS,
@@ -128,7 +147,7 @@ impl ProjectileKind {
 
     pub fn gravity(&self) -> f64 {
         match self {
-            Self::Arrow | Self::SplashPotion(_) => 0.05,
+            Self::Arrow { .. } | Self::SplashPotion(_) => 0.05,
             Self::ExperienceBottle => 0.07,
             Self::FishingHook | Self::Snowball | Self::Egg | Self::EnderPearl => 0.03,
             Self::Fireball { .. } | Self::EnderEye { .. } | Self::Firework { .. } => 0.0,
@@ -137,7 +156,7 @@ impl ProjectileKind {
 
     pub fn spawn_data(&self, owner_entity_id: i32, own_entity_id: i32) -> i32 {
         match self {
-            Self::Arrow => {
+            Self::Arrow { .. } => {
                 if owner_entity_id == 0 {
                     own_entity_id
                 } else {
@@ -169,6 +188,14 @@ impl ProjectileKind {
             _ => 0.0,
         }
     }
+}
+
+pub fn arrow_base_damage(speed: f64) -> i32 {
+    (speed * ProjectileKind::ARROW_BASE_DAMAGE).ceil() as i32
+}
+
+pub fn arrow_critical_bonus_range(base_damage: i32) -> i32 {
+    base_damage / 2 + 2
 }
 
 pub fn rotation(vx: f64, vy: f64, vz: f64) -> (f32, f32) {
@@ -484,7 +511,7 @@ mod tests {
 
         let mut last = level;
         for _ in 0..5 {
-            vy -= ProjectileKind::Arrow.gravity();
+            vy -= ProjectileKind::Arrow { critical: false }.gravity();
             let (_, pitch) = rotation(0.0, vy, 1.0);
             assert!(
                 pitch < last,
@@ -496,7 +523,7 @@ mod tests {
 
     #[test]
     fn the_object_types_are_the_1_8_ids() {
-        assert_eq!(ProjectileKind::Arrow.entity_id(), 60);
+        assert_eq!(ProjectileKind::Arrow { critical: false }.entity_id(), 60);
         assert_eq!(ProjectileKind::FishingHook.entity_id(), 90);
         assert_eq!(ProjectileKind::SplashPotion(0).entity_id(), 73);
     }
@@ -645,8 +672,14 @@ mod tests {
 
         #[test]
         fn an_arrow_carries_its_shooter_plus_one() {
-            assert_eq!(ProjectileKind::Arrow.spawn_data(7, 12), 8);
-            assert_eq!(ProjectileKind::Arrow.spawn_data(0, 12), 12);
+            assert_eq!(
+                ProjectileKind::Arrow { critical: false }.spawn_data(7, 12),
+                8
+            );
+            assert_eq!(
+                ProjectileKind::Arrow { critical: false }.spawn_data(0, 12),
+                12
+            );
         }
 
         #[test]
@@ -894,7 +927,7 @@ mod tests {
             );
             assert!(!ProjectileKind::Firework { lifetime: 30 }.collides_with_blocks());
             for kind in [
-                ProjectileKind::Arrow,
+                ProjectileKind::Arrow { critical: false },
                 ProjectileKind::Snowball,
                 ProjectileKind::EnderPearl,
                 fireball(true, (0.0, 0.0, 1.0)),
@@ -919,7 +952,10 @@ mod tests {
                 ProjectileKind::Firework { lifetime: 37 }.expires_after(),
                 Some(37)
             );
-            assert_eq!(ProjectileKind::Arrow.expires_after(), None);
+            assert_eq!(
+                ProjectileKind::Arrow { critical: false }.expires_after(),
+                None
+            );
             assert_eq!(fireball(false, (0.0, 0.0, 1.0)).expires_after(), None);
         }
 
@@ -991,6 +1027,112 @@ mod tests {
                 )]))),
                 0
             );
+        }
+    }
+
+    mod critical_arrows {
+        use super::*;
+
+        #[test]
+        fn a_fully_drawn_arrow_carries_the_critical_flag() {
+            let crit = ProjectileKind::Arrow { critical: true };
+            assert_eq!(
+                crit.spawn_metadata(),
+                Some((
+                    ProjectileKind::ARROW_FLAGS_INDEX,
+                    ProjectileKind::ARROW_CRITICAL_BIT
+                ))
+            );
+            assert!(crit.is_critical());
+        }
+
+        #[test]
+        fn a_half_drawn_arrow_carries_nothing() {
+            let plain = ProjectileKind::Arrow { critical: false };
+            assert_eq!(plain.spawn_metadata(), None);
+            assert!(!plain.is_critical());
+        }
+
+        #[test]
+        fn the_flag_sits_in_the_index_the_client_reads() {
+            assert_eq!(ProjectileKind::ARROW_FLAGS_INDEX, 16);
+            assert_eq!(ProjectileKind::ARROW_CRITICAL_BIT, 1);
+        }
+
+        #[test]
+        fn critical_changes_nothing_about_how_the_arrow_flies() {
+            let crit = ProjectileKind::Arrow { critical: true };
+            let plain = ProjectileKind::Arrow { critical: false };
+            assert_eq!(crit.gravity(), plain.gravity());
+            assert_eq!(crit.entity_id(), plain.entity_id());
+            assert_eq!(crit.sync_ticks(), plain.sync_ticks());
+            assert_eq!(crit.spawn_data(7, 12), plain.spawn_data(7, 12));
+            assert_eq!(crit.expires_after(), plain.expires_after());
+            assert_eq!(crit.collides_with_blocks(), plain.collides_with_blocks());
+
+            let start = Flight {
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                vx: 3.0,
+                vy: 0.0,
+                vz: 0.0,
+            };
+            assert_eq!(advance(&crit, start), advance(&plain, start));
+        }
+
+        #[test]
+        fn damage_is_the_speed_rounded_up() {
+            assert_eq!(arrow_base_damage(3.0), 6);
+            assert_eq!(arrow_base_damage(1.5), 3);
+            assert_eq!(arrow_base_damage(1.56), 4);
+            assert_eq!(arrow_base_damage(0.56), 2);
+        }
+
+        #[test]
+        fn damage_is_always_a_whole_number_of_half_hearts() {
+            for step in 1..300 {
+                let speed = step as f64 / 100.0;
+                let damage = arrow_base_damage(speed);
+                assert_eq!(damage as f64, (damage as f64).trunc(), "speed {speed}");
+                assert!(damage >= 1, "speed {speed} did no damage");
+            }
+        }
+
+        #[test]
+        fn a_critical_arrow_can_only_ever_hit_harder() {
+            for base in 1..40 {
+                let range = arrow_critical_bonus_range(base);
+                assert!(range >= 2, "base {base} could roll nothing");
+                let best = base + range - 1;
+                assert!(best > base, "base {base} gained nothing");
+                assert!(
+                    best <= base + base / 2 + 1,
+                    "base {base} gained too much: {best}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_full_draw_does_between_six_and_ten() {
+            let base = arrow_base_damage(3.0);
+            let range = arrow_critical_bonus_range(base);
+            assert_eq!(base, 6);
+            assert_eq!(base + range - 1, 10);
+        }
+
+        #[test]
+        fn no_other_projectile_claims_to_be_critical() {
+            for kind in [
+                ProjectileKind::Snowball,
+                ProjectileKind::EnderPearl,
+                ProjectileKind::SplashPotion(16389),
+                ProjectileKind::Firework { lifetime: 30 },
+                ProjectileKind::FishingHook,
+            ] {
+                assert!(!kind.is_critical(), "{kind:?}");
+                assert_eq!(kind.spawn_metadata(), None, "{kind:?}");
+            }
         }
     }
 }
