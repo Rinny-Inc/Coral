@@ -284,7 +284,6 @@ pub async fn try_with_item_on_block(
                 return false;
             }
             world.set(bx, by as u8, bz, Block::air()).await;
-            channels.block_tx.send((bx, by, bz, 0, 0)).ok();
             channels
                 .tnt_prime_tx
                 .send((bx as f64 + 0.5, by as f64, bz as f64 + 0.5, TNT_FUSE_TICKS))
@@ -338,7 +337,6 @@ pub async fn try_with_item_on_block(
             tracing::debug!("[BUCKET] confirmed source, removing");
             // remove the source
             world.set(bx, by as u8, bz, Block::air()).await;
-            channels.block_tx.send((bx, by, bz, 0, 0)).ok();
 
             // recalculate neighbor fluids (it may now drain)
             queue_fluid_update(bx, by, bz, fluid_queue).await;
@@ -416,10 +414,6 @@ pub async fn try_with_item_on_block(
             world
                 .set(tx, ty as u8, tz, Block::new(block_id, meta))
                 .await;
-            channels
-                .block_tx
-                .send((tx, ty, tz, block_id as i32, meta))
-                .ok();
 
             tile_entities.write().await.insert(
                 (tx, ty, tz),
@@ -509,10 +503,6 @@ pub async fn try_with_item_on_block(
 
         let source_id = fluid.block_id();
         world.set(tx, ty as u8, tz, Block::new(source_id, 0)).await;
-        channels
-            .block_tx
-            .send((tx, ty, tz, source_id as i32, 0))
-            .ok();
 
         // start flow simulation
         queue_fluid_update(tx, ty, tz, fluid_queue).await;
@@ -640,10 +630,6 @@ pub async fn try_with_block(
                     Block::new(id, toggle.metadata),
                 )
                 .await;
-            channels
-                .block_tx
-                .send((toggle.x, toggle.y, toggle.z, id as i32, toggle.metadata))
-                .ok();
 
             let sound = if toggle.open {
                 "random.door_open"

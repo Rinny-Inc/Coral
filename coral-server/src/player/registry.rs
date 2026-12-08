@@ -126,6 +126,11 @@ impl<'a> Iterator for NearIter<'a> {
 
 impl PlayerPositions {
     #[inline]
+    pub fn everyone(&self) -> &[NearbyPlayer] {
+        &self.all
+    }
+
+    #[inline]
     pub fn candidates_near(&self, x: f64, z: f64, radius: f64) -> NearIter<'_> {
         let radius = radius.max(0.0);
         let Some(by_chunk) = &self.by_chunk else {

@@ -7,6 +7,9 @@ use std::{
     },
 };
 
+use coral_types::BlockUpdate;
+use tokio::sync::broadcast::Sender;
+
 use crate::{
     blocks::{Block, WorldBlocks},
     generator::{FlatWorldGenerator, WorldGenerator},
@@ -67,8 +70,19 @@ impl World {
             .await
     }
 
+    /// See [`WorldBlocks::set`]
     pub async fn set(&self, x: i32, y: u8, z: i32, block: Block) {
         self.blocks.set(x, y, z, block).await;
+    }
+
+    /// See [`WorldBlocks::set_quiet`]
+    pub async fn set_quiet(&self, x: i32, y: u8, z: i32, block: Block) {
+        self.blocks.set_quiet(x, y, z, block).await;
+    }
+
+    /// See [`WorldBlocks::observe`]
+    pub fn observe(&self, tx: Arc<Sender<BlockUpdate>>) {
+        self.blocks.observe(tx);
     }
 
     pub async fn load(&self, world_dir: &Path) {

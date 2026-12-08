@@ -83,10 +83,6 @@ async fn start_dig(dig: &PlayerDig, state: &mut PlayerState, ctx: &PlayCtx<'_>) 
         ctx.world.set(dig.x, dig.y, dig.z, Block::air()).await;
         queue_fluid_update(dig.x, dig.y as i32, dig.z, ctx.fluid_queue).await;
         ctx.channels
-            .block_tx
-            .send((dig.x, dig.y as i32, dig.z, 0, 0))
-            .ok();
-        ctx.channels
             .sound_tx
             .send((
                 block_break_sound(block.id),
@@ -157,6 +153,8 @@ async fn finish_dig(
         let elapsed = (state.tick_count - state.breaking_started_tick).max(0) as u32;
 
         if elapsed < required_ticks {
+            // Nothin was written:
+            // this re-assert tbe block the client started breaking to put it back where it had vanished
             ctx.channels
                 .block_tx
                 .send((bx, by, bz, block.id as i32, block.metadata))
@@ -166,7 +164,6 @@ async fn finish_dig(
         }
         ctx.world.set(bx, by as u8, bz, Block::air()).await;
         queue_fluid_update(bx, by, bz, ctx.fluid_queue).await;
-        ctx.channels.block_tx.send((bx, by, bz, 0, 0)).ok();
         ctx.channels
             .break_tx
             .send((state.entity_id, bx, by, bz, 10))
@@ -537,10 +534,6 @@ pub(in crate::codec::state::play) async fn player_block_placement(
         .set(tx, ty as u8, tz, Block::new(block_id as u8, block_meta))
         .await;
     queue_fluid_update(tx, ty, tz, ctx.fluid_queue).await;
-    ctx.channels
-        .block_tx
-        .send((tx, ty, tz, block_id, block_meta))
-        .ok();
     ctx.channels
         .sound_tx
         .send((

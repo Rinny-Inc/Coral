@@ -193,7 +193,7 @@ async fn flow_into(
         fizz(x, y, z, channels);
     }
     let flowing = fluid.flowing_variant();
-    set_block(x, y, z, flowing.block_id(), decay, world, channels, queue).await;
+    set_block(x, y, z, flowing.block_id(), decay, world, queue).await;
 }
 
 fn decay_step(fluid: Fluid) -> i32 {
@@ -263,7 +263,7 @@ async fn update_tick(
     queue: &Arc<RwLock<FluidQueue>>,
 ) {
     if let Some(converted) = check_lava_water_reaction(x, y, z, fluid, metadata, world).await {
-        set_block(x, y, z, converted, 0, world, channels, queue).await;
+        set_block(x, y, z, converted, 0, world, queue).await;
         fizz(x, y, z, channels);
         return;
     }
@@ -299,7 +299,7 @@ async fn update_tick(
         if j1 != l {
             l = j1;
             if j1 < 0 {
-                set_block(x, y, z, 0, 0, world, channels, queue).await; // the drain
+                set_block(x, y, z, 0, 0, world, queue).await; // the drain
                 return;
             } else {
                 set_block(
@@ -309,7 +309,6 @@ async fn update_tick(
                     fluid.flowing_variant().block_id(),
                     j1 as u8,
                     world,
-                    channels,
                     queue,
                 )
                 .await;
@@ -320,7 +319,7 @@ async fn update_tick(
         if fluid.kind == FluidKind::Lava {
             let below = world.get(x, (y - 1) as u8, z).await;
             if Fluid::is_water(below.id) {
-                set_block(x, y - 1, z, 1 /* stone */, 0, world, channels, queue).await;
+                set_block(x, y - 1, z, 1 /* stone */, 0, world, queue).await;
                 fizz(x, y - 1, z, channels);
                 return;
             }
@@ -509,11 +508,9 @@ async fn set_block(
     id: u8,
     metadata: u8,
     world: &Arc<World>,
-    channels: &Channels,
     queue: &Arc<RwLock<FluidQueue>>,
 ) {
     world.set(x, y as u8, z, Block::new(id, metadata)).await;
-    channels.block_tx.send((x, y, z, id as i32, metadata)).ok();
     queue_fluid_update(x, y, z, queue).await;
 }
 

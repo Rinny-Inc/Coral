@@ -148,7 +148,6 @@ pub struct CraftDeps<'a> {
 pub enum CraftClick {
     /// Not a slot this module owns; let the ordinary inventory path have it
     NotMine,
-    /// Handled
     /// The window and cursor have been resent
     Handled,
     /// Handled and these stacks could not fit and must be dropped

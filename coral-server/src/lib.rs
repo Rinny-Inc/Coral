@@ -10,6 +10,7 @@ pub mod entity_tracker;
 pub mod experience;
 pub mod explosion;
 pub mod falling;
+pub mod growth;
 pub mod items;
 pub mod mining;
 pub mod mob;

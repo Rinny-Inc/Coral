@@ -234,6 +234,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.entity_tracker.clone(),
     );
 
+    tasks::spawn_random_tick_task(ctx.world.clone(), ctx.player_registry.clone());
+
     tasks::spawn_projectile_task(
         ctx.projectiles.clone(),
         ctx.world.clone(),
@@ -350,7 +352,11 @@ impl ServerContext {
             item_positions: Arc::new(RwLock::new(DroppedItems::new())),
             projectiles: Arc::new(RwLock::new(Vec::new())),
             falling: Arc::new(RwLock::new(Vec::new())),
-            channels: Channels::new(),
+            channels: {
+                let channels = Channels::new();
+                world.observe(channels.block_tx.clone());
+                channels
+            },
             world,
             player_registry: Arc::new(PlayerRegistry::new()),
             private_key: Arc::new(private_key),

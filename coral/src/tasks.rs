@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -28,12 +28,13 @@ use coral_server::{
         can_fall_through, chained_fuse, should_start_falling, spawn_object_data, spawn_object_type,
         step as falling_step, tnt_launch_velocity,
     },
+    growth::{self, FarmlandOutcome, ReedOutcome, farmland_outcome, reed_outcome},
     items::{
         drops::{DroppedItems, block_drop},
         physics::{ItemMotion, step as item_step},
     },
     mob::{MobRegistry, ai::tick_mob, kill},
-    player::registry::{PlayerRegistry, next_entity_id},
+    player::registry::{PlayerPositions, PlayerRegistry, next_entity_id},
     projectile::{
         self, ARROW_GROUND_LIFETIME_TICKS, ENDER_EYE_DROP_IN_FIVE, Flight, LARGE_FIREBALL_POWER,
         Projectile, ProjectileKind, advance, arrow_base_damage, arrow_critical_bonus_range,
@@ -50,6 +51,7 @@ use coral_world::{
     anvil::tile_entity_to_nbt,
     blocks::{Block, fluid::occludes_ray, registry::BlockRegistry},
     nbt::NbtTag,
+    random_tick,
     weather::{Weather, WeatherState},
     world::World,
 };
@@ -70,6 +72,9 @@ const SPLASH_RADIUS: f64 = 4.0;
 const ARROW_SCAN_RADIUS: f64 = 2.0;
 const ORB_PICKUP_RADIUS: f64 = 1.0;
 const ARROW_HIT_MARGIN: f64 = 0.3;
+
+const RANDOM_TICK_CHUNK_RADIUS: i32 = 8;
+const RANDOM_TICK_INDEX_BUILDS_PER_TICK: usize = 4;
 
 /// Why the server is stopping
 #[derive(PartialEq)]
@@ -768,10 +773,6 @@ pub fn spawn_projectile_task(
                     world
                         .set(bx, above as u8, bz, Block::new(blocks::FIRE, 0))
                         .await;
-                    channels
-                        .block_tx
-                        .send((bx, above, bz, blocks::FIRE as i32, 0))
-                        .ok();
                 }
             }
 
@@ -1012,10 +1013,6 @@ pub fn spawn_furnace_task(
                             Block::new(new_id, current.metadata),
                         )
                         .await;
-                    channels
-                        .block_tx
-                        .send((pos.0, pos.1, pos.2, new_id as i32, current.metadata))
-                        .ok();
                 }
 
                 if changed {
@@ -1081,7 +1078,6 @@ pub fn spawn_explosion_task(
                     continue;
                 }
                 world.set(bx, by as u8, bz, Block::air()).await;
-                channels.block_tx.send((bx, by, bz, 0, 0)).ok();
                 queue_fluid_update(bx, by, bz, &fluid_queue).await;
                 cleared.push((bx, by, bz));
 
@@ -1265,7 +1261,6 @@ pub fn spawn_falling_task(
                         continue;
                     }
                     world.set(x, check_y as u8, z, Block::air()).await;
-                    channels.block_tx.send((x, check_y, z, 0, 0)).ok();
 
                     let entity = FallingEntity {
                         entity_id: next_entity_id(),
@@ -1424,10 +1419,6 @@ async fn land_falling_block(
         world
             .set(bx, by as u8, bz, Block::new(block_id, metadata))
             .await;
-        channels
-            .block_tx
-            .send((bx, by, bz, block_id as i32, metadata))
-            .ok();
         return;
     }
 
@@ -1589,4 +1580,182 @@ pub fn spawn_item_physics_task(
             }
         }
     });
+}
+
+pub fn spawn_random_tick_task(world: Arc<World>, player_registry: Arc<PlayerRegistry>) {
+    tokio::spawn(async move {
+        let mut interval = interval(Duration::from_ticks(1));
+        let mut lcg = random_tick::TickLcg::new(0x9E37_79B9);
+
+        loop {
+            interval.tick().await;
+
+            let players = player_registry.position_snapshot().await;
+            let active = active_chunks(&players);
+            if active.is_empty() {
+                continue;
+            }
+
+            let mut builds = 0;
+            let mut due: Vec<(i32, u8, i32)> = Vec::new();
+
+            for (cx, cz) in active {
+                let positions = match world.blocks.tickable_cache(cx, cz).await {
+                    Some(positions) => positions,
+                    None if builds < RANDOM_TICK_INDEX_BUILDS_PER_TICK => {
+                        builds += 1;
+                        world.blocks.tickable_positions(cx, cz).await
+                    }
+                    None => continue,
+                };
+                for position in positions.iter() {
+                    if random_tick_due(&mut lcg) {
+                        due.push(*position);
+                    }
+                }
+            }
+            for (x, y, z) in due {
+                tick_block_at(&world, x, y, z).await;
+            }
+        }
+    });
+}
+
+fn active_chunks(players: &PlayerPositions) -> Vec<(i32, i32)> {
+    let mut seen = HashSet::new();
+    for player in players.everyone() {
+        let (pcx, pcz) = (
+            (player.x.floor() as i32) >> 4,
+            (player.z.floor() as i32) >> 4,
+        );
+        for cx in (pcx - RANDOM_TICK_CHUNK_RADIUS)..=(pcx + RANDOM_TICK_CHUNK_RADIUS) {
+            for cz in (pcz - RANDOM_TICK_CHUNK_RADIUS)..=(pcz + RANDOM_TICK_CHUNK_RADIUS) {
+                seen.insert((cx, cz));
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn random_tick_due(lcg: &mut random_tick::TickLcg) -> bool {
+    let (x, y, z) = lcg.next_in_section();
+    let roll = (x as u32) | ((y as u32) << 4) | ((z as u32) << 8);
+    roll < random_tick::DEFAULT_RANDOM_TICK_SPEED
+}
+
+async fn tick_block_at(world: &Arc<World>, x: i32, y: u8, z: i32) {
+    let block = world.get(x, y, z).await;
+
+    if growth::is_crop(block.id) {
+        tick_crop(world, x, y, z, block).await;
+    } else if block.id == blocks::FARMLAND {
+        tick_farmland(world, x, y, z, block).await;
+    } else if block.id == blocks::REEDS || block.id == blocks::CACTUS {
+        tick_reed(world, x, y, z, block).await;
+    }
+}
+
+async fn sees_sky(world: &Arc<World>, x: i32, y: u8, z: i32) -> bool {
+    for above in (y as i32 + 1)..=255 {
+        if !world.get(x, above as u8, z).await.is_air() {
+            return false;
+        }
+    }
+    true
+}
+
+async fn tick_crop(world: &Arc<World>, x: i32, y: u8, z: i32, block: Block) {
+    if block.metadata >= growth::CROP_RIPE {
+        return;
+    }
+    // TODO: when adding light calculate light too
+    if !sees_sky(world, x, y, z).await {
+        return;
+    }
+
+    let below = y.saturating_sub(1);
+    let mut soil = [[(0u8, 0u8); 3]; 3];
+    for (dx, row) in soil.iter_mut().enumerate() {
+        for (dz, cell) in row.iter_mut().enumerate() {
+            let neighbour = world.get(x + dx as i32 - 1, below, z + dz as i32 - 1).await;
+            *cell = (neighbour.id, neighbour.metadata);
+        }
+    }
+
+    let same = |id: u8| id == block.id;
+    let around = growth::CropSurroundings {
+        soil,
+        same_west: same(world.get(x - 1, y, z).await.id),
+        same_east: same(world.get(x + 1, y, z).await.id),
+        same_north: same(world.get(x, y, z - 1).await.id),
+        same_south: same(world.get(x, y, z + 1).await.id),
+        same_diagonal: same(world.get(x - 1, y, z - 1).await.id)
+            || same(world.get(x - 1, y, z + 1).await.id)
+            || same(world.get(x + 1, y, z - 1).await.id)
+            || same(world.get(x + 1, y, z + 1).await.id),
+    };
+
+    let roll = growth::crop_growth_roll(growth::crop_growth_chance(&around));
+    if rand::rng().random_range(0..roll) != 0 {
+        return;
+    }
+
+    let grown = Block::new(block.id, block.metadata + 1);
+    world.set(x, y, z, grown).await;
+}
+
+async fn tick_farmland(world: &Arc<World>, x: i32, y: u8, z: i32, block: Block) {
+    let mut near_water = false;
+    'search: for dx in -growth::FARMLAND_WATER_REACH..=growth::FARMLAND_WATER_REACH {
+        for dz in -growth::FARMLAND_WATER_REACH..=growth::FARMLAND_WATER_REACH {
+            for dy in 0..=1 {
+                let at = (y as i32 + dy).clamp(0, 255) as u8;
+                let found = world.get(x + dx, at, z + dz).await;
+                if found.id == blocks::WATER || found.id == blocks::FLOWING_WATER {
+                    near_water = true;
+                    break 'search;
+                }
+            }
+        }
+    }
+
+    let above = world.get(x, y.saturating_add(1), z).await;
+    let has_crop = growth::is_crop(above.id);
+
+    let next = match farmland_outcome(block.metadata, near_water, has_crop) {
+        FarmlandOutcome::Unchanged => return,
+        FarmlandOutcome::Moisture(moisture) => Block::new(blocks::FARMLAND, moisture),
+        FarmlandOutcome::RevertToDirt => Block::new(blocks::DIRT, 0),
+    };
+
+    world.set(x, y, z, next).await;
+}
+
+async fn tick_reed(world: &Arc<World>, x: i32, y: u8, z: i32, block: Block) {
+    if !world.get(x, y.saturating_add(1), z).await.is_air() {
+        return;
+    }
+
+    let mut height = 1;
+    while height < growth::REED_MAX_HEIGHT {
+        let below = y as i32 - height;
+        if below < 0 || world.get(x, below as u8, z).await.id != block.id {
+            break;
+        }
+        height += 1;
+    }
+
+    match reed_outcome(block.metadata, height, true) {
+        ReedOutcome::Unchanged => {}
+        ReedOutcome::Age(age) => {
+            let aged = Block::new(block.id, age);
+            world.set_quiet(x, y, z, aged).await;
+        }
+        ReedOutcome::GrowUpward => {
+            let reset = Block::new(block.id, 0);
+            let grown = Block::new(block.id, 0);
+            world.set_quiet(x, y, z, reset).await;
+            world.set(x, y.saturating_add(1), z, grown).await;
+        }
+    }
 }

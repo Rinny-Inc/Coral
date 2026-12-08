@@ -2,18 +2,19 @@ use crate::{
     anvil::{chunk_to_nbt, nbt_to_blocks_raw},
     generator::WorldGenerator,
     nbt::NbtTag,
+    random_tick,
     region::RegionFile,
 };
 use coral_protocol::packets::play::block::BlockFace;
-use coral_types::ids::blocks;
+use coral_types::{BlockUpdate, ids::blocks};
 use coral_types::{ToolKind, ToolMaterial};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, broadcast::Sender};
 
 pub mod definitions;
 pub mod fluid;
@@ -94,16 +95,20 @@ impl Block {
     }
 }
 
+pub type TickablePositions = Arc<Vec<(i32, u8, i32)>>;
+
 pub struct WorldBlocks {
-    // only player modified blocks
+    /// only player modified blocks
     pub blocks: RwLock<HashMap<(i32, i32), ChunkEdits>>,
-    // chunks loaded from disk into mem
+    /// chunks loaded from disk into mem
     pub chunk_cache: RwLock<HashMap<(i32, i32), (Arc<Vec<u8>>, Instant)>>,
-    // cache for better peformances
+    tickable_cache: RwLock<HashMap<(i32, i32), TickablePositions>>,
+    /// cache for better peformances
     pub decoded_cache: RwLock<HashMap<(i32, i32), (ChunkBlock, Instant)>>,
-    // chunks that need to be saved
+    /// chunks that need to be saved
     pub dirty_chunks: RwLock<HashSet<(i32, i32)>>,
     pub world_dir: RwLock<Option<std::path::PathBuf>>,
+    observers: OnceLock<Arc<Sender<BlockUpdate>>>,
 }
 
 const MAX_CACHED_CHUNKS: usize = 2048;
@@ -158,10 +163,16 @@ impl WorldBlocks {
         Self {
             blocks: RwLock::new(HashMap::new()),
             chunk_cache: RwLock::new(HashMap::new()),
+            tickable_cache: RwLock::new(HashMap::new()),
             decoded_cache: RwLock::new(HashMap::new()),
             dirty_chunks: RwLock::new(HashSet::new()),
             world_dir: RwLock::new(None),
+            observers: OnceLock::new(),
         }
+    }
+
+    pub fn observe(&self, tx: Arc<Sender<BlockUpdate>>) {
+        self.observers.set(tx).ok();
     }
 
     pub async fn get_chunk_nbt(&self, cx: i32, cz: i32) -> Option<Arc<Vec<u8>>> {
@@ -324,6 +335,15 @@ impl WorldBlocks {
     }
 
     pub async fn set(&self, x: i32, y: u8, z: i32, block: Block) {
+        self.set_quiet(x, y, z, block).await;
+
+        if let Some(tx) = self.observers.get() {
+            tx.send((x, y as i32, z, block.id as i32, block.metadata))
+                .ok();
+        }
+    }
+
+    pub async fn set_quiet(&self, x: i32, y: u8, z: i32, block: Block) {
         let cx = x >> 4;
         let cz = z >> 4;
 
@@ -337,6 +357,44 @@ impl WorldBlocks {
             .insert((x, y, z), block);
         self.dirty_chunks.write().await.insert((cx, cz));
         self.decoded_cache.write().await.remove(&(cx, cz));
+        self.tickable_cache.write().await.remove(&(cx, cz));
+    }
+
+    pub async fn tickable_cache(&self, cx: i32, cz: i32) -> Option<TickablePositions> {
+        self.tickable_cache.read().await.get(&(cx, cz)).cloned()
+    }
+
+    pub async fn tickable_positions(&self, cx: i32, cz: i32) -> TickablePositions {
+        if let Some(cached) = self.tickable_cache.read().await.get(&(cx, cz)) {
+            return cached.clone();
+        }
+        let mut found: Vec<(i32, u8, i32)> = Vec::new();
+
+        if let Some(nbt) = self.get_chunk_nbt(cx, cz).await {
+            let mut stored = HashMap::new();
+            nbt_to_blocks_raw(&nbt, &mut stored);
+            for (position, block) in &stored {
+                if random_tick::ticks_randomly(block.id) {
+                    found.push(*position);
+                }
+            }
+        }
+
+        if let Some(edits) = self.blocks.read().await.get(&(cx, cz)) {
+            found.retain(|position| !edits.contains_key(position));
+            for (position, block) in edits {
+                if random_tick::ticks_randomly(block.id) {
+                    found.push(*position);
+                }
+            }
+        }
+
+        let found = Arc::new(found);
+        self.tickable_cache
+            .write()
+            .await
+            .insert((cx, cz), found.clone());
+        found
     }
 
     pub async fn mark_chunk_dirty(&self, cx: i32, cz: i32) {
@@ -364,6 +422,11 @@ impl WorldBlocks {
         cache.retain(|key, (_, last_accessed)| {
             dirty.contains(key) || now.duration_since(*last_accessed) < max_age
         });
+        let kept: HashSet<(i32, i32)> = cache.keys().copied().collect();
+        self.tickable_cache
+            .write()
+            .await
+            .retain(|key, _| kept.contains(key));
 
         let evicted = before - cache.len();
         if evicted > 0 {
@@ -1258,5 +1321,56 @@ mod placement_tests {
                 index(face)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod observer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_write_announces_itself_to_an_observer() {
+        let blocks = WorldBlocks::new();
+        let tx = Arc::new(tokio::sync::broadcast::channel(16).0);
+        let mut rx = tx.subscribe();
+        blocks.observe(tx);
+
+        blocks.set(5, 64, -9, Block::new(blocks::FIRE, 3)).await;
+
+        assert_eq!(rx.try_recv().unwrap(), (5, 64, -9, blocks::FIRE as i32, 3));
+    }
+
+    #[tokio::test]
+    async fn a_quiet_write_announces_nothing() {
+        let blocks = WorldBlocks::new();
+        let tx = Arc::new(tokio::sync::broadcast::channel(16).0);
+        let mut rx = tx.subscribe();
+        blocks.observe(tx);
+
+        blocks
+            .set_quiet(5, 64, -9, Block::new(blocks::FIRE, 3))
+            .await;
+
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            blocks
+                .get(5, 64, -9, &crate::generator::FlatWorldGenerator::new())
+                .await
+                .id,
+            blocks::FIRE
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_with_nobody_watching_is_not_an_error() {
+        let blocks = WorldBlocks::new();
+        blocks.set(0, 64, 0, Block::new(blocks::FIRE, 0)).await;
+        assert_eq!(
+            blocks
+                .get(0, 64, 0, &crate::generator::FlatWorldGenerator::new())
+                .await
+                .id,
+            blocks::FIRE
+        );
     }
 }
