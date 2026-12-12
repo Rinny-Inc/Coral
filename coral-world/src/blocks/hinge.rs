@@ -1,7 +1,7 @@
 use coral_types::ids::blocks;
 
 const HINGE_OPEN: u8 = 0x4;
-const DOOR_UPPER: u8 = 0x8;
+pub const DOOR_UPPER: u8 = 0x8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HingeToggle {
@@ -37,7 +37,18 @@ pub fn is_redstone_only(block_id: u8) -> bool {
     matches!(block_id, blocks::IRON_DOOR | blocks::IRON_TRAPDOOR)
 }
 
-fn is_door(block_id: u8) -> bool {
+pub fn door_partner_y(block_id: u8, metadata: u8, y: u8) -> Option<u8> {
+    if !is_door(block_id) {
+        return None;
+    }
+    if metadata & DOOR_UPPER != 0 {
+        y.checked_sub(1)
+    } else {
+        y.checked_add(1)
+    }
+}
+
+pub fn is_door(block_id: u8) -> bool {
     matches!(
         block_id,
         blocks::WOODEN_DOOR

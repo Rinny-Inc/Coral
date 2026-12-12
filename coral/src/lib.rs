@@ -35,6 +35,7 @@ use tokio::sync::{
     RwLock,
     broadcast::{Sender, channel},
 };
+use uuid::Uuid;
 
 pub type JoinLeave = (Player, bool);
 type AnimationUpdate = (i32, EntityAnimationType);
@@ -92,6 +93,7 @@ pub struct Channels {
     pub mob_death_tx: Arc<Sender<MobDeath>>,
     pub entity_status_tx: Arc<Sender<EntityStatusBroadcast>>,
     pub world_effect_tx: Arc<Sender<WorldEffectEvent>>,
+    pub arrow_stuck_tx: Arc<Sender<Uuid>>,
 }
 impl Channels {
     pub fn new() -> Self {
@@ -145,6 +147,7 @@ impl Channels {
             mob_death_tx: Arc::new(channel::<MobDeath>(256).0),
             entity_status_tx: Arc::new(channel::<EntityStatusBroadcast>(256).0),
             world_effect_tx: Arc::new(channel::<WorldEffectEvent>(1000).0),
+            arrow_stuck_tx: Arc::new(channel::<Uuid>(100).0),
         }
     }
 }

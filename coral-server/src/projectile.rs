@@ -26,6 +26,12 @@ pub const EYE_CLIMB_RATE: f64 = 0.014_999_999_664_723_873;
 
 pub const ARROW_GROUND_LIFETIME_TICKS: u32 = 6000;
 
+pub const ARROW_COUNT_INDEX: u8 = 9;
+pub const ARROW_STUCK_MAX: u8 = 127;
+
+pub const OWNER_GRACE_TICKS: u32 = 5;
+pub const ARROW_SHAKE_TICKS: u32 = 7;
+
 #[derive(Debug, Clone)]
 pub struct Projectile {
     pub entity_id: i32,
@@ -38,8 +44,9 @@ pub struct Projectile {
     pub vy: f64,
     pub vz: f64,
     pub ticks_alive: u32,
-    pub left_owner: bool,
     pub ticks_in_ground: Option<u32>,
+    pub free_shot: bool,
+    pub damage_rating: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -145,6 +152,13 @@ impl ProjectileKind {
         !matches!(self, Self::EnderEye { .. } | Self::Firework { .. })
     }
 
+    pub fn collides_with_entities(&self) -> bool {
+        !matches!(
+            self,
+            Self::EnderEye { .. } | Self::Firework { .. } | Self::FishingHook
+        )
+    }
+
     pub fn gravity(&self) -> f64 {
         match self {
             Self::Arrow { .. } | Self::SplashPotion(_) => 0.05,
@@ -190,8 +204,49 @@ impl ProjectileKind {
     }
 }
 
+/// What walking into landed arrow does
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowCollect {
+    /// Taken into the inventory & gone from world
+    Give,
+    /// Gone from world only
+    Vanish,
+    /// Left standing
+    Leave,
+}
+
+pub fn arrow_collect(
+    ticks_in_ground: Option<u32>,
+    creative_shot: bool,
+    collector_in_creative: bool,
+) -> ArrowCollect {
+    match ticks_in_ground {
+        Some(ticks) if ticks >= ARROW_SHAKE_TICKS => {
+            if !creative_shot {
+                ArrowCollect::Give
+            } else if collector_in_creative {
+                ArrowCollect::Vanish
+            } else {
+                ArrowCollect::Leave
+            }
+        }
+        _ => ArrowCollect::Leave,
+    }
+}
+
 pub fn arrow_base_damage(speed: f64) -> i32 {
-    (speed * ProjectileKind::ARROW_BASE_DAMAGE).ceil() as i32
+    arrow_damage(speed, ProjectileKind::ARROW_BASE_DAMAGE)
+}
+
+pub fn arrow_damage(speed: f64, rating: f64) -> i32 {
+    (speed * rating).ceil() as i32
+}
+
+pub fn power_damage_rating(level: u8) -> f64 {
+    if level == 0 {
+        return ProjectileKind::ARROW_BASE_DAMAGE;
+    }
+    ProjectileKind::ARROW_BASE_DAMAGE + level as f64 * 0.5 + 0.5
 }
 
 pub fn arrow_critical_bonus_range(base_damage: i32) -> i32 {
@@ -253,6 +308,10 @@ pub fn throw_velocity(
     vz += spread.2 * THROW_SPREAD;
 
     (vx * speed, vy * speed, vz * speed)
+}
+
+pub fn arrow_stuck_timer(count: u8) -> i32 {
+    20 * (30 - i32::from(count))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1133,6 +1192,176 @@ mod tests {
                 assert!(!kind.is_critical(), "{kind:?}");
                 assert_eq!(kind.spawn_metadata(), None, "{kind:?}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod arrow_stuck_tests {
+    use super::*;
+
+    #[test]
+    fn every_thrown_thing_notices_players() {
+        for kind in [
+            ProjectileKind::Arrow { critical: false },
+            ProjectileKind::Snowball,
+            ProjectileKind::Egg,
+            ProjectileKind::EnderPearl,
+            ProjectileKind::ExperienceBottle,
+            ProjectileKind::SplashPotion(16389),
+            ProjectileKind::Fireball {
+                large: true,
+                acceleration: (0.0, 0.0, 0.0),
+            },
+        ] {
+            assert!(kind.collides_with_entities(), "{kind:?} should hit players");
+        }
+    }
+
+    #[test]
+    fn three_things_pass_through_everyone() {
+        for kind in [
+            ProjectileKind::EnderEye {
+                target: (0.0, 0.0, 0.0),
+            },
+            ProjectileKind::Firework { lifetime: 30 },
+            ProjectileKind::FishingHook,
+        ] {
+            assert!(!kind.collides_with_entities(), "{kind:?} should not");
+        }
+    }
+
+    #[test]
+    fn the_owner_is_safe_for_five_ticks() {
+        assert_eq!(OWNER_GRACE_TICKS, 5);
+    }
+
+    #[test]
+    fn one_arrow_stays_for_twenty_nine_seconds() {
+        assert_eq!(arrow_stuck_timer(1), 580);
+    }
+
+    #[test]
+    fn a_fuller_body_sheds_them_faster() {
+        assert!(arrow_stuck_timer(5) < arrow_stuck_timer(1));
+        assert_eq!(arrow_stuck_timer(29), 20);
+    }
+
+    #[test]
+    fn past_thirty_the_clock_is_already_spent() {
+        assert!(arrow_stuck_timer(30) <= 0);
+        assert!(arrow_stuck_timer(ARROW_STUCK_MAX) <= 0);
+    }
+
+    #[test]
+    fn the_index_is_the_living_entity_arrow_count() {
+        assert_eq!(ARROW_COUNT_INDEX, 9);
+    }
+}
+
+#[cfg(test)]
+mod arrow_collect_tests {
+    use super::*;
+
+    #[test]
+    fn an_arrow_in_flight_is_never_collectable() {
+        assert_eq!(arrow_collect(None, false, false), ArrowCollect::Leave);
+        assert_eq!(arrow_collect(None, false, true), ArrowCollect::Leave);
+    }
+
+    #[test]
+    fn a_landed_arrow_waits_out_the_shake() {
+        for ticks in 0..ARROW_SHAKE_TICKS {
+            assert_eq!(
+                arrow_collect(Some(ticks), false, false),
+                ArrowCollect::Leave,
+                "collectable after only {ticks} ticks"
+            );
+        }
+        assert_eq!(
+            arrow_collect(Some(ARROW_SHAKE_TICKS), false, false),
+            ArrowCollect::Give
+        );
+    }
+
+    #[test]
+    fn an_ordinary_arrow_is_given_to_anyone() {
+        let settled = Some(ARROW_SHAKE_TICKS);
+        assert_eq!(arrow_collect(settled, false, false), ArrowCollect::Give);
+        assert_eq!(arrow_collect(settled, false, true), ArrowCollect::Give);
+    }
+
+    #[test]
+    fn a_creative_shot_arrow_hands_nothing_over() {
+        let settled = Some(ARROW_SHAKE_TICKS);
+        assert_eq!(arrow_collect(settled, true, true), ArrowCollect::Vanish);
+        assert_eq!(arrow_collect(settled, true, false), ArrowCollect::Leave);
+    }
+
+    #[test]
+    fn an_arrow_at_the_end_of_its_life_is_still_collectable() {
+        assert_eq!(
+            arrow_collect(Some(ARROW_GROUND_LIFETIME_TICKS - 1), false, false),
+            ArrowCollect::Give
+        );
+    }
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+
+    #[test]
+    fn no_power_leaves_the_rating_alone() {
+        assert_eq!(power_damage_rating(0), ProjectileKind::ARROW_BASE_DAMAGE);
+    }
+
+    #[test]
+    fn the_first_level_is_worth_a_whole_point() {
+        assert_eq!(power_damage_rating(1), 3.0);
+        assert_eq!(power_damage_rating(2), 3.5);
+        assert_eq!(power_damage_rating(3), 4.0);
+        assert_eq!(power_damage_rating(4), 4.5);
+        assert_eq!(power_damage_rating(5), 5.0);
+    }
+
+    #[test]
+    fn every_level_beats_the_one_below() {
+        let mut previous = power_damage_rating(0);
+        for level in 1..=5 {
+            let rating = power_damage_rating(level);
+            assert!(rating > previous, "level {level} is not an improvement");
+            previous = rating;
+        }
+    }
+
+    #[test]
+    fn the_rating_scales_with_the_draw() {
+        let full =
+            arrow_damage(1.0, power_damage_rating(5)) - arrow_damage(1.0, power_damage_rating(0));
+        let weak =
+            arrow_damage(0.2, power_damage_rating(5)) - arrow_damage(0.2, power_damage_rating(0));
+        assert!(full > weak, "full {full} should beat weak {weak}");
+    }
+
+    #[test]
+    fn base_damage_still_agrees_with_the_rated_form() {
+        for speed in [0.1, 0.5, 1.0, 2.0, 3.0] {
+            assert_eq!(
+                arrow_base_damage(speed),
+                arrow_damage(speed, ProjectileKind::ARROW_BASE_DAMAGE),
+                "speed {speed}"
+            );
+        }
+    }
+
+    #[test]
+    fn damage_is_always_a_whole_number_of_half_hearts() {
+        for speed in [0.01, 0.1, 0.49, 1.0] {
+            assert!(
+                arrow_damage(speed, power_damage_rating(0)) >= 1,
+                "speed {speed}"
+            );
         }
     }
 }

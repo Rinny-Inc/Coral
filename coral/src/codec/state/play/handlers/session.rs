@@ -185,8 +185,13 @@ pub(in crate::codec::state::play) async fn update_sign(
     }
     state.editing_sign = None;
 
-    let sanitize =
-        |s: &str| -> String { s.chars().filter(|c| *c != '\u{00a7}').take(16).collect() };
+    let sanitize = |s: &str| -> String {
+        ChatBuilder::plain_text(s)
+            .chars()
+            .filter(|c| *c != '\u{00a7}')
+            .take(16)
+            .collect()
+    };
 
     let lines = [
         sanitize(&sign.lines[0]),

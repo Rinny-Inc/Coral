@@ -6,17 +6,26 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     bounding_box::EntityBounds,
+    enchantment,
     entity_tracker::TrackedEntity,
     experience::{self, XpOrb},
     items::{drop_physics::break_drop_velocity, drops::block_drop},
     mining::{break_time_ticks, can_harvest},
     player::registry::next_entity_id,
-    projectile::{Projectile, ProjectileKind, throw_origin},
+    projectile::{Projectile, ProjectileKind, power_damage_rating, throw_origin},
     reach,
 };
-use coral_types::GameMode;
 use coral_types::ids::{EMPTY_SLOT, items};
-use coral_world::blocks::{Block, placement_metadata};
+use coral_types::{GameMode, ids::blocks};
+use coral_world::blocks::{
+    Block,
+    from_item::{
+        bed_facing, bed_halves, bed_head_offset, bed_partner_offset, block_for_item, door_facing,
+        door_halves, door_hinge_right, is_bed_item, is_two_block_item,
+    },
+    hinge::door_partner_y,
+    placement_metadata,
+};
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
@@ -76,12 +85,161 @@ pub(in crate::codec::state::play) async fn player_dig(
     }
 }
 
+async fn break_pair_partner(bx: i32, by: u8, bz: i32, block: Block, ctx: &PlayCtx<'_>) {
+    let (px, py, pz) = if block.id == blocks::BED {
+        let (dx, dz) = bed_partner_offset(block.metadata);
+        (bx + dx, by, bz + dz)
+    } else if let Some(partner_y) = door_partner_y(block.id, block.metadata, by) {
+        (bx, partner_y, bz)
+    } else {
+        return;
+    };
+    if ctx.world.get(px, py, pz).await.id != block.id {
+        return;
+    }
+
+    ctx.world.set(px, py, pz, Block::air()).await;
+    queue_fluid_update(px, py as i32, pz, ctx.fluid_queue).await;
+}
+
+async fn place_door(
+    framed: &mut Framed<TcpStream, Codec>,
+    state: &mut PlayerState,
+    ctx: &PlayCtx<'_>,
+    block_id: u8,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+) -> Flow {
+    if ty + 1 > 255 || !ctx.world.get(tx, ty as u8, tz).await.is_air() {
+        return Flow::Continue;
+    }
+    if !ctx.world.get(tx, (ty + 1) as u8, tz).await.is_air() {
+        return Flow::Continue;
+    }
+
+    let yaw = ctx
+        .player_registry
+        .get(&state.uuid)
+        .await
+        .map(|p| p.yaw)
+        .unwrap_or(0.0);
+    let facing = door_facing(yaw);
+
+    let (left, right) = door_sides(facing);
+    let mut solid = [0u8; 2];
+    let mut same_door = [false; 2];
+    for (slot, (dx, dz)) in [left, right].into_iter().enumerate() {
+        for dy in 0..2 {
+            let neighbour = ctx.world.get(tx + dx, (ty + dy) as u8, tz + dz).await;
+            if neighbour.id == block_id {
+                same_door[slot] = true;
+            } else if ctx.block_registry.is_solid(neighbour.id) {
+                solid[slot] += 1;
+            }
+        }
+    }
+
+    let hinge_right = door_hinge_right(solid[0], solid[1], same_door[0], same_door[1]);
+    let (lower, upper) = door_halves(facing, hinge_right);
+
+    if state.gamemode == GameMode::Survival {
+        state
+            .consume_held_one(framed, ctx.player_registry, ctx.item_registry, ctx.channels)
+            .await;
+    }
+
+    ctx.world
+        .set(tx, ty as u8, tz, Block::new(block_id, lower))
+        .await;
+    ctx.world
+        .set(tx, (ty + 1) as u8, tz, Block::new(block_id, upper))
+        .await;
+    queue_fluid_update(tx, ty, tz, ctx.fluid_queue).await;
+
+    ctx.channels
+        .sound_tx
+        .send((
+            "random.door_close",
+            tx as f64,
+            ty as f64,
+            tz as f64,
+            1.0,
+            63,
+        ))
+        .ok();
+
+    Flow::Continue
+}
+async fn place_bed(
+    framed: &mut Framed<TcpStream, Codec>,
+    state: &mut PlayerState,
+    ctx: &PlayCtx<'_>,
+    block_id: u8,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+) -> Flow {
+    let yaw = ctx
+        .player_registry
+        .get(&state.uuid)
+        .await
+        .map(|p| p.yaw)
+        .unwrap_or(0.0);
+    let facing = bed_facing(yaw);
+    let (dx, dz) = bed_head_offset(facing);
+    let (hx, hz) = (tx + dx, tz + dz);
+
+    if ty < 1 {
+        return Flow::Continue;
+    }
+
+    for (bx, bz) in [(tx, tz), (hx, hz)] {
+        if !ctx.world.get(bx, ty as u8, bz).await.is_air() {
+            return Flow::Continue;
+        }
+        let below = ctx.world.get(bx, (ty - 1) as u8, bz).await;
+        if !ctx.block_registry.is_solid(below.id) {
+            return Flow::Continue;
+        }
+    }
+
+    let (foot, head) = bed_halves(facing);
+
+    if state.gamemode == GameMode::Survival {
+        state
+            .consume_held_one(framed, ctx.player_registry, ctx.item_registry, ctx.channels)
+            .await;
+    }
+
+    ctx.world
+        .set(tx, ty as u8, tz, Block::new(block_id, foot))
+        .await;
+    ctx.world
+        .set(hx, ty as u8, hz, Block::new(block_id, head))
+        .await;
+    queue_fluid_update(tx, ty, tz, ctx.fluid_queue).await;
+    queue_fluid_update(hx, ty, hz, ctx.fluid_queue).await;
+
+    Flow::Continue
+}
+
+fn door_sides(facing: u8) -> ((i32, i32), (i32, i32)) {
+    match facing {
+        0 => ((0, -1), (0, 1)), // facing east:  left north, right south
+        1 => ((1, 0), (-1, 0)), // facing south: left east,  right west
+        2 => ((0, 1), (0, -1)), // facing west:  left south, right north
+        _ => ((-1, 0), (1, 0)), // facing north: left west,  right east
+    }
+}
+
 async fn start_dig(dig: &PlayerDig, state: &mut PlayerState, ctx: &PlayCtx<'_>) -> Flow {
     let block = ctx.world.get(dig.x, dig.y, dig.z).await;
 
     if state.gamemode == GameMode::Creative {
         ctx.world.set(dig.x, dig.y, dig.z, Block::air()).await;
         queue_fluid_update(dig.x, dig.y as i32, dig.z, ctx.fluid_queue).await;
+        break_pair_partner(dig.x, dig.y, dig.z, block, ctx).await;
         ctx.channels
             .sound_tx
             .send((
@@ -164,6 +322,7 @@ async fn finish_dig(
         }
         ctx.world.set(bx, by as u8, bz, Block::air()).await;
         queue_fluid_update(bx, by, bz, ctx.fluid_queue).await;
+        break_pair_partner(bx, by as u8, bz, block, ctx).await;
         ctx.channels
             .break_tx
             .send((state.entity_id, bx, by, bz, 10))
@@ -383,6 +542,18 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
                 p.yaw,
             );
 
+            let bow = state.inventory.slots[state.held_slot as usize].clone();
+            let power_level = bow
+                .as_ref()
+                .map(|stack| enchantment::level_of(stack, enchantment::POWER))
+                .unwrap_or(0);
+            let infinite = bow
+                .as_ref()
+                .map(|stack| enchantment::level_of(stack, enchantment::INFINITY) > 0)
+                .unwrap_or(false);
+
+            let free_shot = state.gamemode == GameMode::Creative || infinite;
+
             let proj = Projectile {
                 entity_id: arrow_eid,
                 owner_entity_id: state.entity_id,
@@ -396,8 +567,9 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
                 vy: dy * speed + state.velocity.1.max(0.0),
                 vz: dz * speed + state.velocity.2,
                 ticks_alive: 0,
-                left_owner: false,
                 ticks_in_ground: None,
+                free_shot,
+                damage_rating: power_damage_rating(power_level),
             };
 
             ctx.projectiles.write().await.push(proj.clone());
@@ -423,7 +595,7 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
                 .send(("random.bow", p.x, p.y, p.z, 1.0, 63))
                 .ok();
 
-            if state.gamemode == GameMode::Survival {
+            if state.gamemode == GameMode::Survival && !infinite {
                 state.consume_arrow_from_inventory();
             }
         }
@@ -500,9 +672,16 @@ pub(in crate::codec::state::play) async fn player_block_placement(
         return Flow::Continue;
     }
 
-    let block_id = place.held_item_id as i32;
-    if block_id <= 0 || block_id > 255 {
+    let Some(block_id) = block_for_item(place.held_item_id) else {
         return Flow::Continue;
+    };
+
+    if is_two_block_item(place.held_item_id) {
+        return place_door(framed, state, ctx, block_id, tx, ty, tz).await;
+    }
+
+    if is_bed_item(place.held_item_id) {
+        return place_bed(framed, state, ctx, block_id, tx, ty, tz).await;
     }
 
     let block_meta = {
@@ -520,7 +699,7 @@ pub(in crate::codec::state::play) async fn player_block_placement(
 
         let cursor_y = place.cursor_y as f32 / 16.0; // 0-15 -> 0.0-1.0
 
-        placement_metadata(block_id as u8, item_meta, face, yaw, cursor_y)
+        placement_metadata(block_id, item_meta, face, yaw, cursor_y)
     };
 
     if state.gamemode == GameMode::Survival {
@@ -531,13 +710,13 @@ pub(in crate::codec::state::play) async fn player_block_placement(
 
     ctx.world
         .blocks
-        .set(tx, ty as u8, tz, Block::new(block_id as u8, block_meta))
+        .set(tx, ty as u8, tz, Block::new(block_id, block_meta))
         .await;
     queue_fluid_update(tx, ty, tz, ctx.fluid_queue).await;
     ctx.channels
         .sound_tx
         .send((
-            block_break_sound(block_id as u8),
+            block_break_sound(block_id),
             tx as f64 + 0.5,
             ty as f64 + 0.5,
             tz as f64 + 0.5,

@@ -35,7 +35,7 @@ pub(in crate::codec::state::play) async fn creative_inventory_action(
                 count: creative.item_count,
                 metadata: creative.item_damage,
                 durability: 0,
-                nbt: None,
+                nbt: creative.nbt.clone(),
             });
         }
         if idx < 9 && idx == state.held_slot as usize {

@@ -10,6 +10,10 @@ use coral_server::{
     entity_tracker::EntityTracker,
     items::{ItemRegistry, drops::DroppedItems},
     player::{Player, registry::PlayerRegistry},
+    projectile::{
+        ARROW_COUNT_INDEX, ArrowCollect, Projectile, ProjectileKind, arrow_collect,
+        arrow_stuck_timer,
+    },
 };
 use coral_types::{GameMode, ext::TicksExt, ids::items};
 use coral_world::{playerdata::MAX_AIR_TICKS, world::World};
@@ -39,11 +43,13 @@ pub async fn handle_tick(
     item_positions: &Arc<RwLock<DroppedItems>>,
     entity_tracker: &Arc<RwLock<EntityTracker>>,
     world: &Arc<World>,
+    projectiles: &Arc<RwLock<Vec<Projectile>>>,
     channels: &Channels,
 ) {
     tick_effects(framed, state, player_registry, &channels.chat_tx).await;
     tick_block_breaking_progress(state, &channels.break_tx).await;
     tick_food_and_regen(framed, state, config, player_registry, &channels.chat_tx).await;
+    tick_arrows_stuck(state);
     if let Some(update) = state.watcher.take_dirty(state.entity_id) {
         channels.meta_tx.send(update).ok();
     }
@@ -74,6 +80,16 @@ pub async fn handle_tick(
         &channels.sound_tx,
     )
     .await;
+    tick_arrow_pickup(
+        framed,
+        state,
+        &player,
+        projectiles,
+        entity_tracker,
+        &channels.pickup_tx,
+        &channels.sound_tx,
+    )
+    .await;
     tick_drowning(
         framed,
         state,
@@ -95,6 +111,22 @@ pub async fn handle_tick(
             &channels.sound_tx,
         )
         .await;
+}
+
+fn tick_arrows_stuck(state: &mut PlayerState) {
+    if state.arrows_stuck == 0 {
+        return;
+    }
+    if state.arrow_hit_timer <= 0 {
+        state.arrow_hit_timer = arrow_stuck_timer(state.arrows_stuck);
+    }
+    state.arrow_hit_timer -= 1;
+    if state.arrow_hit_timer <= 0 {
+        state.arrows_stuck -= 1;
+        state
+            .watcher
+            .set(ARROW_COUNT_INDEX, MetadataValue::Byte(state.arrows_stuck));
+    }
 }
 
 async fn tick_block_breaking_progress(
@@ -238,6 +270,94 @@ async fn tick_item_pickup(
         let pitch = (63i16 + rand::rng().random_range(-12i16..=12)).clamp(0, 255) as u8;
         sound_tx
             .send(("random.pop", player.x, player.y, player.z, 0.2, pitch))
+            .ok();
+    }
+}
+async fn tick_arrow_pickup(
+    framed: &mut Framed<TcpStream, Codec>,
+    state: &mut PlayerState,
+    player: &Player,
+    projectiles: &Arc<RwLock<Vec<Projectile>>>,
+    entity_tracker: &Arc<RwLock<EntityTracker>>,
+    pickup_tx: &Arc<Sender<ItemPickup>>,
+    sound_tx: &Arc<Sender<SoundEffect>>,
+) {
+    let player_bb = EntityBounds::player(state.is_sneaking);
+    let arrow_bb = EntityBounds::projectile();
+    let in_creative = state.gamemode == GameMode::Creative;
+
+    let mut taken: Vec<(i32, f64, f64, f64)> = vec![];
+    let mut to_send: Vec<(i16, i16, u8, i16)> = vec![];
+
+    {
+        let mut list = projectiles.write().await;
+        list.retain(|proj| {
+            if !matches!(proj.kind, ProjectileKind::Arrow { .. }) {
+                return true;
+            }
+            match arrow_collect(proj.ticks_in_ground, proj.free_shot, in_creative) {
+                ArrowCollect::Leave => return true,
+                ArrowCollect::Vanish => {
+                    if !player_bb.intersects(
+                        player.x, player.y, player.z, &arrow_bb, proj.x, proj.y, proj.z,
+                    ) {
+                        return true;
+                    }
+                    taken.push((proj.entity_id, proj.x, proj.y, proj.z));
+                    return false;
+                }
+                ArrowCollect::Give => {}
+            }
+            if !player_bb.intersects(
+                player.x, player.y, player.z, &arrow_bb, proj.x, proj.y, proj.z,
+            ) {
+                return true;
+            }
+
+            let outcome = state.inventory.add_item(items::ARROW, 1, 0);
+            // No room, the arrow is left standing
+            if outcome.touched.is_empty() || outcome.leftover > 0 {
+                return true;
+            }
+            for (packet_slot, internal_idx) in &outcome.touched {
+                let count = state.inventory.slots[*internal_idx]
+                    .as_ref()
+                    .map(|s| s.count)
+                    .unwrap_or(0);
+                to_send.push((*packet_slot, items::ARROW, count, 0));
+            }
+            taken.push((proj.entity_id, proj.x, proj.y, proj.z));
+            false
+        });
+    }
+    if taken.is_empty() {
+        return;
+    }
+
+    for (slot, item_id, count, metadata) in to_send {
+        send_packet(
+            framed,
+            SetSlot {
+                window_id: 0,
+                slot,
+                item_id,
+                count,
+                metadata,
+                nbt: None,
+            },
+        )
+        .await;
+    }
+
+    let ids: Vec<i32> = taken.iter().map(|(eid, ..)| *eid).collect();
+    entity_tracker.write().await.untrack_many(&ids);
+
+    for (eid, x, y, z) in taken {
+        pickup_tx.send((state.entity_id, state.uuid, eid)).ok();
+        let mut rng = rand::rng();
+        let pitch = ((rng.random::<f32>() - rng.random::<f32>()) * 0.7 + 1.0) * 2.0;
+        sound_tx
+            .send(("random.pop", x, y, z, 0.2, (pitch * 63.0).min(255.0) as u8))
             .ok();
     }
 }

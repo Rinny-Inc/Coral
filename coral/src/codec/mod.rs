@@ -354,6 +354,8 @@ struct PlayerState {
     air_ticks: i16,
     last_sent_air_tick: i16,
     fire_ticks: i16,
+    arrows_stuck: u8,
+    arrow_hit_timer: i32,
     watcher: DataWatcher,
     in_lava: bool,
 }
@@ -426,6 +428,8 @@ impl PlayerState {
             air_ticks: MAX_AIR_TICKS,
             last_sent_air_tick: MAX_AIR_TICKS,
             fire_ticks: 0,
+            arrows_stuck: 0,
+            arrow_hit_timer: 0,
             watcher: DataWatcher::new(),
             in_lava: false,
         }

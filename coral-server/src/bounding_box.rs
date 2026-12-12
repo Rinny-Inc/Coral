@@ -41,6 +41,20 @@ impl BoundingBox {
         from: (f64, f64, f64),
         to: (f64, f64, f64),
     ) -> bool {
+        self.path_entry(box_x, box_y, box_z, marging, from, to)
+            .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn path_entry(
+        &self,
+        box_x: f64,
+        box_y: f64,
+        box_z: f64,
+        marging: f64,
+        from: (f64, f64, f64),
+        to: (f64, f64, f64),
+    ) -> Option<f64> {
         let half = self.width / 2.0 + marging;
         let min = (box_x - half, box_y - marging, box_z - half);
         let max = (box_x + half, box_y + self.height + marging, box_z + half);
@@ -58,7 +72,7 @@ impl BoundingBox {
 
             if delta == 0.0 {
                 if start < lo || start > hi {
-                    return false;
+                    return None;
                 }
                 continue;
             }
@@ -72,10 +86,10 @@ impl BoundingBox {
             enter = enter.max(near);
             leave = leave.min(far);
             if enter > leave {
-                return false;
+                return None;
             }
         }
-        true
+        Some(enter)
     }
 
     pub fn contains(&self, box_x: f64, box_y: f64, box_z: f64, px: f64, py: f64, pz: f64) -> bool {
@@ -154,6 +168,54 @@ mod intercepts_path_tests {
     use super::*;
 
     const MARGIN: f64 = 0.3;
+
+    #[test]
+    fn the_entry_point_is_where_the_path_meets_the_box() {
+        let t = player()
+            .path_entry(4.0, 0.0, 0.0, MARGIN, (0.0, 1.0, 0.0), (10.0, 1.0, 0.0))
+            .unwrap();
+        assert!((t - 0.34).abs() < 1e-9, "entry was {t}");
+    }
+
+    #[test]
+    fn the_nearer_of_two_boxes_has_the_smaller_entry() {
+        let near = player()
+            .path_entry(2.0, 0.0, 0.0, MARGIN, (0.0, 1.0, 0.0), (10.0, 1.0, 0.0))
+            .unwrap();
+        let far = player()
+            .path_entry(7.0, 0.0, 0.0, MARGIN, (0.0, 1.0, 0.0), (10.0, 1.0, 0.0))
+            .unwrap();
+        assert!(near < far);
+    }
+
+    #[test]
+    fn a_path_that_misses_has_no_entry() {
+        assert!(
+            player()
+                .path_entry(4.0, 0.0, 9.0, MARGIN, (0.0, 1.0, 0.0), (10.0, 1.0, 0.0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_path_starting_inside_enters_at_once() {
+        let t = player()
+            .path_entry(0.0, 0.0, 0.0, MARGIN, (0.0, 1.0, 0.0), (10.0, 1.0, 0.0))
+            .unwrap();
+        assert_eq!(t, 0.0);
+    }
+
+    #[test]
+    fn the_entry_agrees_with_the_yes_or_no() {
+        for z in [0.0, 0.5, 1.0, 5.0] {
+            let from = (0.0, 1.0, 0.0);
+            let to = (10.0, 1.0, 0.0);
+            assert_eq!(
+                player().intercepts_path(4.0, 0.0, z, MARGIN, from, to),
+                player().path_entry(4.0, 0.0, z, MARGIN, from, to).is_some()
+            );
+        }
+    }
 
     fn player() -> BoundingBox {
         EntityBounds::player(false)

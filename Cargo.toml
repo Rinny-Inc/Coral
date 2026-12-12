@@ -19,16 +19,16 @@ cipher = "0.5.2"
 flate2 = "1.1.11"
 futures = "0.3.34"
 num-bigint = "0.5.1"
-rand = "0.10.4"
+rand = "0.10.5"
 reqwest = { version = "0.13.5", features = ["json"] }
 rsa = { version = "0.10.0", features = ["pkcs1v15"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 tar = "0.4.46"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
 toml = "1.2.3+spec-1.1.0"

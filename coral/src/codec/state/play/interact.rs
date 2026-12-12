@@ -110,8 +110,9 @@ async fn spawn_projectile(
         vy,
         vz,
         ticks_alive: 0,
-        left_owner: false,
         ticks_in_ground: None,
+        free_shot: false,
+        damage_rating: 0.0,
     };
     projectiles.write().await.push(proj.clone());
     channels
@@ -194,8 +195,9 @@ pub async fn try_with_item(
                     vy,
                     vz,
                     ticks_alive: 0,
-                    left_owner: false,
                     ticks_in_ground: None,
+                    free_shot: false,
+                    damage_rating: 0.0,
                 };
                 projectiles.write().await.push(proj.clone());
                 channels

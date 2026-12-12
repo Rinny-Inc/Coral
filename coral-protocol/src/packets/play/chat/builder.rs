@@ -431,6 +431,36 @@ impl ChatBuilder {
     pub fn plain_json(text: &str) -> String {
         Self::new(text).build()
     }
+    pub fn plain_text(json: &str) -> String {
+        // "Recursion is bad" I know, idgasf imma come back to this later
+        fn walk(value: &serde_json::Value, out: &mut String) {
+            match value {
+                serde_json::Value::String(s) => out.push_str(s),
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        walk(item, out);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    if let Some(serde_json::Value::String(text)) = map.get("text") {
+                        out.push_str(text);
+                    }
+                    if let Some(extra) = map.get("extra") {
+                        walk(extra, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        match serde_json::from_str::<serde_json::Value>(json) {
+            Ok(value) => {
+                let mut out = String::new();
+                walk(&value, &mut out);
+                out
+            }
+            Err(_) => json.to_string(),
+        }
+    }
     pub fn colored_json(text: &str, color: ChatColor) -> String {
         Self::new(text).color(color).build()
     }
@@ -785,6 +815,49 @@ mod chat_color_tests {
                 "char {code:?} is not a code"
             );
             assert!(ChatColor::from_code(code).is_none(), "char {code:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod plain_text_tests {
+    use super::*;
+
+    #[test]
+    fn a_json_string_literal_loses_its_quotes() {
+        assert_eq!(ChatBuilder::plain_text("\"hello\""), "hello");
+    }
+
+    #[test]
+    fn an_untouched_line_comes_back_empty() {
+        assert_eq!(ChatBuilder::plain_text("\"\""), "");
+    }
+
+    #[test]
+    fn an_object_yields_its_text() {
+        assert_eq!(ChatBuilder::plain_text(r#"{"text":"shop"}"#), "shop");
+    }
+
+    #[test]
+    fn extra_children_are_joined_in_order() {
+        assert_eq!(
+            ChatBuilder::plain_text(r#"{"text":"a","extra":[{"text":"b"},{"text":"c"}]}"#),
+            "abc"
+        );
+    }
+
+    #[test]
+    fn unparseable_input_is_kept_as_it_is() {
+        assert_eq!(ChatBuilder::plain_text("bare text"), "bare text");
+    }
+
+    #[test]
+    fn a_round_trip_through_plain_json_is_the_identity() {
+        for line in ["", "shop", "a b c", "x\"y"] {
+            assert_eq!(
+                ChatBuilder::plain_text(&ChatBuilder::plain_json(line)),
+                line
+            );
         }
     }
 }

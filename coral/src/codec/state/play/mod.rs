@@ -47,7 +47,7 @@ use coral_server::{
         Player,
         registry::{PlayerRegistry, next_entity_id},
     },
-    projectile::{self, ProjectileKind},
+    projectile::{self, ARROW_COUNT_INDEX, ARROW_STUCK_MAX, ProjectileKind},
     tile_entities::TileEntityStore,
 };
 use coral_types::{
@@ -231,6 +231,7 @@ pub async fn play(
     let mut mob_attack_rx = channels.mob_attack_tx.subscribe();
     let mut entity_status_rx = channels.entity_status_tx.subscribe();
     let mut world_effect_rx = channels.world_effect_tx.subscribe();
+    let mut arrow_stuck_rx = channels.arrow_stuck_tx.subscribe();
 
     for mob in mob_registry.all().await {
         send_packet(
@@ -314,6 +315,7 @@ pub async fn play(
                     &item_positions,
                     &entity_tracker,
                     &world,
+                    &projectiles,
                     &channels,
                 ).await;
             }
@@ -905,6 +907,13 @@ pub async fn play(
                     continue;
                 }
                 send_packet(framed, UpdateSign { x, y, z, lines }).await;
+            }
+            Ok(uuid) = arrow_stuck_rx.recv() => {
+                if uuid != state.uuid {
+                    continue;
+                }
+                state.arrows_stuck = state.arrows_stuck.saturating_add(1).min(ARROW_STUCK_MAX);
+                state.watcher.set(ARROW_COUNT_INDEX, MetadataValue::Byte(state.arrows_stuck));
             }
             Ok((uuid, health, food, food_saturation, attacker_eid)) = dmg_rx.recv() => {
                 if uuid != state.uuid {

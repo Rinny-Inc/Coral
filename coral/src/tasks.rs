@@ -11,7 +11,7 @@ use coral_command::{
 };
 use coral_protocol::packets::play::{
     chat::builder::{ChatBuilder, ChatColor},
-    entity::TileEntity,
+    entity::{EntityMetadata, MetadataValue, TileEntity},
     inventory::ItemStack,
 };
 use coral_server::{
@@ -34,16 +34,18 @@ use coral_server::{
         physics::{ItemMotion, step as item_step},
     },
     mob::{MobRegistry, ai::tick_mob, kill},
-    player::registry::{PlayerPositions, PlayerRegistry, next_entity_id},
+    player::registry::{NearbyPlayer, PlayerPositions, PlayerRegistry, next_entity_id},
     projectile::{
-        self, ARROW_GROUND_LIFETIME_TICKS, ENDER_EYE_DROP_IN_FIVE, Flight, LARGE_FIREBALL_POWER,
-        Projectile, ProjectileKind, advance, arrow_base_damage, arrow_critical_bonus_range,
+        self, ARROW_GROUND_LIFETIME_TICKS, ENDER_EYE_DROP_IN_FIVE, Flight, LARGE_FIREBALL_DAMAGE,
+        LARGE_FIREBALL_POWER, OWNER_GRACE_TICKS, Projectile, ProjectileKind, SMALL_FIREBALL_DAMAGE,
+        advance, arrow_critical_bonus_range, arrow_damage,
     },
     smelting::{can_smelt_into, fuel_burn_ticks, fuel_residue, furnace_needs_tick, smelt_result},
     tile_entities::TileEntityStore,
+    voxel_walk::{self, MAX_BLOCKS_PER_STEP, VoxelWalk},
 };
 use coral_types::{
-    DespawnEntity, ExplosionEvent, GameMode, dist_sq3, dist3,
+    DespawnEntity, ExplosionEvent, GameMode, dist3,
     ext::TicksExt,
     ids::{blocks, effects as effects_ids, items, particles},
 };
@@ -403,6 +405,59 @@ pub fn spawn_chunk_cache_cleanup_task(world: Arc<World>) {
 
 const PEARL_FALL_DAMAGE: f32 = 5.0;
 
+async fn hurt_player(
+    target: &NearbyPlayer,
+    damage: f32,
+    attacker_entity_id: i32,
+    player_registry: &Arc<PlayerRegistry>,
+    channels: &Channels,
+) {
+    let Some(hit) = player_registry.get_by_entity_id(target.entity_id).await else {
+        return;
+    };
+    let new_health = (hit.health - damage).max(0.0);
+
+    player_registry
+        .update_health(&target.uuid, new_health, hit.food, hit.food_saturation)
+        .await;
+    channels
+        .dmg_tx
+        .send((
+            target.uuid,
+            new_health,
+            hit.food,
+            hit.food_saturation,
+            attacker_entity_id,
+        ))
+        .ok();
+}
+
+async fn arrow_struck_player(
+    proj: &Projectile,
+    target: &NearbyPlayer,
+    player_registry: &Arc<PlayerRegistry>,
+    channels: &Channels,
+    to_remove: &mut Vec<i32>,
+) {
+    let speed = (proj.vx.powi(2) + proj.vy.powi(2) + proj.vz.powi(2)).sqrt();
+    let mut damage = arrow_damage(speed, proj.damage_rating);
+    if proj.kind.is_critical() {
+        damage += rand::rng().random_range(0..arrow_critical_bonus_range(damage));
+    }
+
+    hurt_player(
+        target,
+        damage as f32,
+        proj.owner_entity_id,
+        player_registry,
+        channels,
+    )
+    .await;
+
+    channels.arrow_stuck_tx.send(target.uuid).ok();
+    to_remove.push(proj.entity_id);
+}
+
 pub fn spawn_projectile_task(
     projectiles: Arc<RwLock<Vec<Projectile>>>,
     world: Arc<World>,
@@ -433,6 +488,8 @@ pub fn spawn_projectile_task(
                 fires,
                 impact_particles,
                 world_effects,
+                landings,
+                crit_cleared,
             ) = {
                 let mut list = projectiles.write().await;
                 let mut to_remove = vec![];
@@ -446,6 +503,10 @@ pub fn spawn_projectile_task(
                 let mut fires: Vec<(i32, i32, i32)> = vec![];
                 let mut impact_particles: Vec<(i32, f64, f64, f64, f32, i32, [i32; 2])> = vec![];
                 let mut world_effects: Vec<(i32, f64, f64, f64, i32)> = vec![];
+                let mut landings: Vec<(f64, f64, f64)> = vec![];
+                let mut crit_cleared: Vec<i32> = vec![];
+
+                let mut block_scratch: Vec<Option<Block>> = Vec::with_capacity(MAX_BLOCKS_PER_STEP);
 
                 for proj in list.iter_mut() {
                     proj.ticks_alive += 1;
@@ -505,28 +566,107 @@ pub fn spawn_projectile_task(
                         continue;
                     }
 
-                    let bx = proj.x.floor() as i32;
-                    let by = proj.y.floor() as i32;
-                    let bz = proj.z.floor() as i32;
+                    let stepped_to = (proj.x, proj.y, proj.z);
+                    let mut hit: Option<(i32, i32, i32, f64)> = None;
 
-                    let block = world.get(bx, by.clamp(0, 255) as u8, bz).await;
-                    let hit_block = proj.kind.collides_with_blocks()
-                        && !block.is_air()
-                        && (0..255).contains(&by);
+                    if proj.kind.collides_with_blocks() {
+                        let mut path = [(0i32, 0u8, 0i32); MAX_BLOCKS_PER_STEP];
+                        let mut ts = [0.0f64; MAX_BLOCKS_PER_STEP];
+                        let mut n = 0;
+                        for crossing in VoxelWalk::new(stepped_from, stepped_to) {
+                            if !(0..=255).contains(&crossing.block.1) {
+                                continue;
+                            }
+                            path[n] = (crossing.block.0, crossing.block.1 as u8, crossing.block.2);
+                            ts[n] = crossing.t;
+                            n += 1;
+                        }
+                        world.get_many(&path[..n], &mut block_scratch).await;
+                        for (i, found) in block_scratch.iter().enumerate() {
+                            let solid = found.is_some_and(|b| !b.is_air());
+                            if solid {
+                                hit = Some((path[i].0, i32::from(path[i].1), path[i].2, ts[i]));
+                                break;
+                            }
+                        }
+                    }
 
-                    if hit_block {
-                        let (ix, iy, iz) = stepped_from;
+                    let scan_to = match hit {
+                        Some((_, _, _, t)) => voxel_walk::point_at(stepped_from, stepped_to, t),
+                        None => stepped_to,
+                    };
+
+                    let mut struck: Option<NearbyPlayer> = None;
+                    let mut struck_t = f64::INFINITY;
+                    if proj.kind.collides_with_entities() {
+                        for target in positions.candidates_near(
+                            stepped_from.0,
+                            stepped_from.2,
+                            ARROW_SCAN_RADIUS,
+                        ) {
+                            if target.is_dead {
+                                continue;
+                            }
+                            if target.entity_id == proj.owner_entity_id
+                                && proj.ticks_alive < OWNER_GRACE_TICKS
+                            {
+                                continue;
+                            }
+                            if let Some(t) = EntityBounds::player(target.is_sneaking).path_entry(
+                                target.x,
+                                target.y,
+                                target.z,
+                                ARROW_HIT_MARGIN,
+                                stepped_from,
+                                scan_to,
+                            ) && t < struck_t
+                            {
+                                struck_t = t;
+                                struck = Some(*target);
+                            }
+                        }
+                    }
+
+                    let hit_block = hit.is_some() && struck.is_none();
+                    let (bx, by, bz, hit_t) = hit.unwrap_or((0, 0, 0, 0.0));
+
+                    if hit_block || struck.is_some() {
+                        let (ix, iy, iz) = match &struck {
+                            Some(_) => voxel_walk::point_at(stepped_from, scan_to, struck_t),
+                            None => voxel_walk::point_at(stepped_from, stepped_to, hit_t),
+                        };
                         match proj.kind {
                             ProjectileKind::Arrow { .. } => {
-                                proj.x = ix;
-                                proj.y = iy;
-                                proj.z = iz;
+                                if let Some(target) = &struck {
+                                    arrow_struck_player(
+                                        proj,
+                                        target,
+                                        &player_registry,
+                                        &channels,
+                                        &mut to_remove,
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                                let rest =
+                                    voxel_walk::backed_off((ix, iy, iz), stepped_from, stepped_to);
+
+                                proj.x = rest.0;
+                                proj.y = rest.1;
+                                proj.z = rest.2;
                                 let (yaw, pitch) = projectile::rotation(proj.vx, proj.vy, proj.vz);
 
                                 proj.vx = 0.0;
                                 proj.vy = 0.0;
                                 proj.vz = 0.0;
                                 proj.ticks_in_ground = Some(0);
+
+                                if proj.kind.is_critical() {
+                                    proj.kind = ProjectileKind::Arrow { critical: false };
+                                    crit_cleared.push(proj.entity_id);
+                                }
+
+                                landings.push((proj.x, proj.y, proj.z));
 
                                 moves.push((proj.entity_id, proj.x, proj.y, proj.z, yaw, pitch));
                             }
@@ -536,9 +676,24 @@ pub fn spawn_projectile_task(
                                 proj.vz = 0.0;
                             }
                             ProjectileKind::Fireball { large, .. } => {
+                                if let Some(target) = &struck {
+                                    let damage = if large {
+                                        LARGE_FIREBALL_DAMAGE
+                                    } else {
+                                        SMALL_FIREBALL_DAMAGE
+                                    };
+                                    hurt_player(
+                                        target,
+                                        damage,
+                                        proj.owner_entity_id,
+                                        &player_registry,
+                                        &channels,
+                                    )
+                                    .await;
+                                }
                                 if large {
                                     explosions.push((ix, iy, iz));
-                                } else {
+                                } else if struck.is_none() {
                                     fires.push((bx, by, bz));
                                 }
                                 to_remove.push(proj.entity_id);
@@ -554,6 +709,16 @@ pub fn spawn_projectile_task(
                                     _ => (particles::SNOWBALL, [0, 0]),
                                 };
                                 impact_particles.push((id, ix, iy, iz, 0.0, 8, extra));
+                                if let Some(target) = &struck {
+                                    hurt_player(
+                                        target,
+                                        0.0,
+                                        proj.owner_entity_id,
+                                        &player_registry,
+                                        &channels,
+                                    )
+                                    .await;
+                                }
                                 to_remove.push(proj.entity_id);
                             }
                             ProjectileKind::EnderPearl => {
@@ -566,6 +731,16 @@ pub fn spawn_projectile_task(
                                     32,
                                     [0, 0],
                                 ));
+                                if let Some(target) = &struck {
+                                    hurt_player(
+                                        target,
+                                        0.0,
+                                        proj.owner_entity_id,
+                                        &player_registry,
+                                        &channels,
+                                    )
+                                    .await;
+                                }
                                 pearl_landing.push((proj.owner_entity_id, ix, iy, iz));
                                 to_remove.push(proj.entity_id);
                             }
@@ -617,69 +792,6 @@ pub fn spawn_projectile_task(
                         continue;
                     }
 
-                    if matches!(proj.kind, ProjectileKind::Arrow { .. }) {
-                        for target in positions.candidates_near(proj.x, proj.z, ARROW_SCAN_RADIUS) {
-                            if target.is_dead {
-                                continue;
-                            }
-
-                            if target.entity_id == proj.owner_entity_id && !proj.left_owner {
-                                if dist_sq3(target.x, target.y, target.z, proj.x, proj.y, proj.z)
-                                    >= 1.0
-                                {
-                                    proj.left_owner = true;
-                                }
-                                continue;
-                            }
-
-                            if EntityBounds::player(target.is_sneaking).intercepts_path(
-                                target.x,
-                                target.y,
-                                target.z,
-                                ARROW_HIT_MARGIN,
-                                stepped_from,
-                                (proj.x, proj.y, proj.z),
-                            ) {
-                                let Some(hit) =
-                                    player_registry.get_by_entity_id(target.entity_id).await
-                                else {
-                                    continue;
-                                };
-                                let speed =
-                                    (proj.vx.powi(2) + proj.vy.powi(2) + proj.vz.powi(2)).sqrt();
-                                let mut damage = arrow_base_damage(speed);
-                                if proj.kind.is_critical() {
-                                    damage += rand::rng()
-                                        .random_range(0..arrow_critical_bonus_range(damage));
-                                }
-                                let damage = damage as f32;
-                                let new_health = (hit.health - damage).max(0.0);
-
-                                player_registry
-                                    .update_health(
-                                        &target.uuid,
-                                        new_health,
-                                        hit.food,
-                                        hit.food_saturation,
-                                    )
-                                    .await;
-                                channels
-                                    .dmg_tx
-                                    .send((
-                                        target.uuid,
-                                        new_health,
-                                        hit.food,
-                                        hit.food_saturation,
-                                        proj.owner_entity_id,
-                                    ))
-                                    .ok();
-
-                                to_remove.push(proj.entity_id); // TODO: future me -> there's EntityLiving#arrowStuck available on paper
-                                break;
-                            }
-                        }
-                    }
-
                     if proj.ticks_alive > 6000 {
                         to_remove.push(proj.entity_id);
                         continue;
@@ -708,6 +820,8 @@ pub fn spawn_projectile_task(
                     fires,
                     impact_particles,
                     world_effects,
+                    landings,
+                    crit_cleared,
                 )
             };
 
@@ -738,6 +852,22 @@ pub fn spawn_projectile_task(
                         thrower.food_saturation,
                         owner_eid,
                     ))
+                    .ok();
+            }
+            for (x, y, z) in landings {
+                let pitch = 1.2f32 / (rand::rng().random::<f32>() * 0.2 + 0.9);
+                channels
+                    .sound_tx
+                    .send(("random.bowhit", x, y, z, 1.0, (pitch * 63.0) as u8))
+                    .ok();
+            }
+            for eid in crit_cleared {
+                channels
+                    .meta_tx
+                    .send(EntityMetadata {
+                        entity_id: eid,
+                        entries: vec![(ProjectileKind::ARROW_FLAGS_INDEX, MetadataValue::Byte(0))],
+                    })
                     .ok();
             }
             for (effect_id, x, y, z, data) in world_effects {

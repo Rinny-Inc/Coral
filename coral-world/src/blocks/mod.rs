@@ -18,6 +18,7 @@ use tokio::sync::{RwLock, broadcast::Sender};
 
 pub mod definitions;
 pub mod fluid;
+pub mod from_item;
 pub mod hinge;
 pub mod registry;
 
@@ -790,6 +791,28 @@ pub fn placement_metadata(
             _ => 3,
         },
 
+        blocks::TRAPDOOR | blocks::IRON_TRAPDOOR => {
+            let hinge = match face {
+                BlockFace::North => 0,
+                BlockFace::South => 1,
+                BlockFace::West => 2,
+                BlockFace::East => 3,
+                BlockFace::Up | BlockFace::Down => match yaw_to_facing(yaw) {
+                    BlockFace::South => 0,
+                    BlockFace::North => 1,
+                    BlockFace::East => 2,
+                    _ => 3,
+                },
+            };
+            let top = if face == BlockFace::Down || (face != BlockFace::Up && cursor_y > 0.5) {
+                0x8
+            } else {
+                0x0
+            };
+
+            hinge | top
+        }
+
         blocks::STONE_SLAB | blocks::WOODEN_SLAB | blocks::STONE_SLAB2 => {
             let variant = item_meta & 0x7;
             let top = if face == BlockFace::Down || (face != BlockFace::Up && cursor_y > 0.5) {
@@ -1372,5 +1395,117 @@ mod observer_tests {
                 .id,
             blocks::FIRE
         );
+    }
+}
+
+#[cfg(test)]
+mod trapdoor_placement_tests {
+    use super::*;
+
+    fn meta(face: BlockFace, yaw: f32, cursor_y: f32) -> u8 {
+        placement_metadata(blocks::TRAPDOOR, 0, face, yaw, cursor_y)
+    }
+
+    #[test]
+    fn a_trapdoor_hinges_on_the_block_that_was_clicked() {
+        assert_eq!(meta(BlockFace::North, 0.0, 0.1) & 0x3, 0);
+        assert_eq!(meta(BlockFace::South, 0.0, 0.1) & 0x3, 1);
+        assert_eq!(meta(BlockFace::West, 0.0, 0.1) & 0x3, 2);
+        assert_eq!(meta(BlockFace::East, 0.0, 0.1) & 0x3, 3);
+    }
+
+    #[test]
+    fn every_side_gives_a_different_hinge() {
+        let mut seen: Vec<u8> = [
+            BlockFace::North,
+            BlockFace::South,
+            BlockFace::West,
+            BlockFace::East,
+        ]
+        .iter()
+        .map(|f| meta(*f, 0.0, 0.1) & 0x3)
+        .collect();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn clicking_the_underside_puts_it_in_the_top_half() {
+        assert_eq!(meta(BlockFace::Down, 0.0, 0.5) & 0x8, 0x8);
+    }
+
+    #[test]
+    fn clicking_the_top_puts_it_in_the_bottom_half() {
+        assert_eq!(meta(BlockFace::Up, 0.0, 0.5) & 0x8, 0);
+    }
+
+    #[test]
+    fn a_side_click_goes_by_which_half_was_hit() {
+        assert_eq!(meta(BlockFace::North, 0.0, 0.9) & 0x8, 0x8);
+        assert_eq!(meta(BlockFace::North, 0.0, 0.1) & 0x8, 0);
+    }
+
+    #[test]
+    fn a_trapdoor_is_never_placed_already_open() {
+        for face in [
+            BlockFace::North,
+            BlockFace::South,
+            BlockFace::West,
+            BlockFace::East,
+            BlockFace::Up,
+            BlockFace::Down,
+        ] {
+            for cursor_y in [0.0, 0.5, 1.0] {
+                assert_eq!(meta(face, 0.0, cursor_y) & 0x4, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_floor_trapdoor_hinges_behind_the_placer() {
+        assert_eq!(meta(BlockFace::Up, 0.0, 0.5) & 0x3, 1);
+        assert_eq!(meta(BlockFace::Up, 180.0, 0.5) & 0x3, 0);
+    }
+}
+
+#[cfg(test)]
+mod door_partner_tests {
+    use crate::blocks::hinge::door_partner_y;
+
+    use super::*;
+
+    #[test]
+    fn the_lower_half_points_up_and_the_upper_half_down() {
+        assert_eq!(door_partner_y(blocks::WOODEN_DOOR, 0x2, 64), Some(65));
+        assert_eq!(door_partner_y(blocks::WOODEN_DOOR, 0x8 | 0x1, 65), Some(64));
+    }
+
+    #[test]
+    fn every_door_kind_has_a_partner() {
+        for id in [
+            blocks::WOODEN_DOOR,
+            blocks::IRON_DOOR,
+            blocks::SPRUCE_DOOR,
+            blocks::BIRCH_DOOR,
+            blocks::JUNGLE_DOOR,
+            blocks::ACACIA_DOOR,
+            blocks::DARK_OAK_DOOR,
+        ] {
+            assert_eq!(door_partner_y(id, 0, 70), Some(71), "block {id}");
+        }
+    }
+
+    #[test]
+    fn a_trapdoor_has_no_partner() {
+        assert_eq!(door_partner_y(blocks::TRAPDOOR, 0, 64), None);
+        assert_eq!(door_partner_y(blocks::IRON_TRAPDOOR, 0x8, 64), None);
+        assert_eq!(door_partner_y(blocks::FENCE_GATE, 0, 64), None);
+        assert_eq!(door_partner_y(blocks::STONE, 0, 64), None);
+    }
+
+    #[test]
+    fn the_world_floor_and_ceiling_have_no_partner() {
+        assert_eq!(door_partner_y(blocks::WOODEN_DOOR, 0x8, 0), None);
+        assert_eq!(door_partner_y(blocks::WOODEN_DOOR, 0, 255), None);
     }
 }

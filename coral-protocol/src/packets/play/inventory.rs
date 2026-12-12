@@ -187,10 +187,12 @@ impl Slot {
         let metadata = reader.read_i16();
 
         let rest = reader.remaining_slice();
+        let mut tag = None;
         if !rest.is_empty() && rest[0] != 0 {
             let mut nbt = NbtReader::new(rest);
-            nbt.read_named_root();
+            let (_, parsed) = nbt.read_named_root();
             reader.advance(nbt.consumed());
+            tag = Some(parsed);
         } else if !rest.is_empty() {
             reader.advance(1);
         }
@@ -199,7 +201,7 @@ impl Slot {
             item_id,
             count,
             metadata,
-            nbt: None,
+            nbt: tag,
         }
     }
 }
@@ -371,6 +373,7 @@ pub struct CreativeInventoryAction {
     pub item_id: i16,
     pub item_count: u8,
     pub item_damage: i16,
+    pub nbt: Option<NbtTag>,
 }
 impl PacketIn for CreativeInventoryAction {
     const ID: i32 = 0x10;
@@ -378,17 +381,13 @@ impl PacketIn for CreativeInventoryAction {
     fn decode(buf: &mut bytes::Bytes) -> std::io::Result<Self> {
         let mut reader = Reader::new(buf);
         let slot = reader.read_i16();
-        let item_id = reader.read_i16();
-        let (item_count, item_damage) = if item_id != -1 {
-            (reader.read_byte(), reader.read_i16())
-        } else {
-            (0, 0)
-        };
+        let stack = Slot::read_untrusted(&mut reader);
         Ok(CreativeInventoryAction {
             slot,
-            item_id,
-            item_count,
-            item_damage,
+            item_id: stack.item_id,
+            item_count: stack.count,
+            item_damage: stack.metadata,
+            nbt: stack.nbt,
         })
     }
 }
