@@ -3,6 +3,9 @@ use coral_world::blocks::registry::BlockRegistry;
 
 use crate::items::ItemRegistry;
 
+const HARVEST_PENALTY: f32 = 1.5;
+const NO_HARVEST_PENALTY: f32 = 5.0;
+
 pub fn can_harvest(
     item_registry: &ItemRegistry,
     block_registry: &BlockRegistry,
@@ -29,9 +32,6 @@ pub fn material_meets(have: ToolMaterial, need: ToolMaterial) -> bool {
     rank(have) >= rank(need)
 }
 
-const HARVEST_PENALTY: f32 = 1.5;
-const NO_HARVEST_PENALTY: f32 = 5.0;
-
 pub fn break_time_ticks(
     item_registry: &ItemRegistry,
     block_registry: &BlockRegistry,
@@ -39,6 +39,7 @@ pub fn break_time_ticks(
     block_id: u8,
     in_water: bool,
     on_ground: bool,
+    efficiency: u8,
 ) -> u32 {
     let hardness = block_registry.hardness(block_id);
     if hardness <= 0.0 {
@@ -47,7 +48,10 @@ pub fn break_time_ticks(
     if hardness.is_infinite() {
         return u32::MAX;
     }
-    let speed = item_registry.mining_speed(item_id, block_id);
+    let mut speed = item_registry.mining_speed(item_id, block_id);
+    if speed > 1.0 {
+        speed += crate::enchantment::effect::efficiency_bonus(efficiency);
+    }
 
     let penalty = if can_harvest(item_registry, block_registry, item_id, block_id) {
         HARVEST_PENALTY
@@ -116,8 +120,8 @@ mod tests {
     #[test]
     fn breaking_something_you_cannot_harvest_takes_longer() {
         let (items, blocks) = registries();
-        let by_hand = break_time_ticks(&items, &blocks, BARE_HAND, STONE, false, true);
-        let with_tool = break_time_ticks(&items, &blocks, WOODEN_PICKAXE, STONE, false, true);
+        let by_hand = break_time_ticks(&items, &blocks, BARE_HAND, STONE, false, true, 0);
+        let with_tool = break_time_ticks(&items, &blocks, WOODEN_PICKAXE, STONE, false, true, 0);
         assert!(
             by_hand > with_tool,
             "bare hand {by_hand} ticks vs pickaxe {with_tool}"
@@ -127,7 +131,7 @@ mod tests {
     #[test]
     fn the_penalty_is_the_ratio_the_client_uses() {
         let (items, blocks) = registries();
-        let by_hand = break_time_ticks(&items, &blocks, BARE_HAND, STONE, false, true) as f32;
+        let by_hand = break_time_ticks(&items, &blocks, BARE_HAND, STONE, false, true, 0) as f32;
         let hardness = blocks.hardness(STONE);
         assert_eq!(by_hand, (hardness * 5.0 * 20.0).ceil());
     }
@@ -135,7 +139,7 @@ mod tests {
     #[test]
     fn a_harvesting_tool_is_unchanged_from_before() {
         let (items, blocks) = registries();
-        let ticks = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, false, true);
+        let ticks = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, false, true, 0);
         let speed = items.mining_speed(DIAMOND_PICKAXE, STONE);
         let expected = ((blocks.hardness(STONE) * 1.5 / speed) * 20.0).ceil() as u32;
         assert_eq!(ticks, expected);
@@ -148,15 +152,15 @@ mod tests {
         let seconds = blocks.hardness(STONE) * 1.5 / speed;
         let ticks = |multiplier: f32| (seconds * multiplier * 20.0).ceil() as u32;
 
-        let wet = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, true, true);
-        let airborne = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, false, false);
-        let both = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, true, false);
+        let wet = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, true, true, 0);
+        let airborne = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, false, false, 0);
+        let both = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, true, false, 0);
 
         assert_eq!(wet, ticks(5.0));
         assert_eq!(airborne, ticks(5.0));
         assert_eq!(both, ticks(25.0));
 
-        let base = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, false, true);
+        let base = break_time_ticks(&items, &blocks, DIAMOND_PICKAXE, STONE, false, true, 0);
         assert!(wet > base && both > wet);
     }
 
@@ -166,7 +170,7 @@ mod tests {
         for block in 0..=255u8 {
             if blocks.hardness(block) <= 0.0 {
                 assert_eq!(
-                    break_time_ticks(&items, &blocks, BARE_HAND, block, true, false),
+                    break_time_ticks(&items, &blocks, BARE_HAND, block, true, false, 0),
                     0,
                     "block {block}"
                 );

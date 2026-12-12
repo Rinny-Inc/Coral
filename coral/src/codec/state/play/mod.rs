@@ -232,6 +232,8 @@ pub async fn play(
     let mut entity_status_rx = channels.entity_status_tx.subscribe();
     let mut world_effect_rx = channels.world_effect_tx.subscribe();
     let mut arrow_stuck_rx = channels.arrow_stuck_tx.subscribe();
+    let mut impulse_rx = channels.impulse_tx.subscribe();
+    let mut ignite_rx = channels.ignite_tx.subscribe();
 
     for mob in mob_registry.all().await {
         send_packet(
@@ -914,6 +916,25 @@ pub async fn play(
                 }
                 state.arrows_stuck = state.arrows_stuck.saturating_add(1).min(ARROW_STUCK_MAX);
                 state.watcher.set(ARROW_COUNT_INDEX, MetadataValue::Byte(state.arrows_stuck));
+            }
+            Ok((uuid, ix, iy, iz)) = impulse_rx.recv() => {
+                if uuid != state.uuid {
+                    continue;
+                }
+                send_packet(framed, EntityVelocity {
+                    entity_id: state.entity_id,
+                    vx: ix,
+                    vy: iy,
+                    vz: iz,
+                }).await;
+            }
+            Ok((uuid, ticks)) = ignite_rx.recv() => {
+                if uuid != state.uuid {
+                    continue;
+                }
+                if ticks as i16 > state.fire_ticks {
+                    state.fire_ticks = ticks as i16;
+                }
             }
             Ok((uuid, health, food, food_saturation, attacker_eid)) = dmg_rx.recv() => {
                 if uuid != state.uuid {

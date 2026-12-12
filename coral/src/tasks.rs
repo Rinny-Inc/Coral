@@ -16,6 +16,7 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     bounding_box::EntityBounds,
+    enchantment::effect,
     entity_sync::{Encoded, encode, needs_sync},
     entity_tracker::{EntityTracker, TrackedEntity},
     experience::{XpOrb, orb_split},
@@ -453,6 +454,16 @@ async fn arrow_struck_player(
         channels,
     )
     .await;
+
+    if let Some(impulse) = effect::punch_impulse(proj.knockback_strength, proj.vx, proj.vz) {
+        channels
+            .impulse_tx
+            .send((target.uuid, impulse.0, impulse.1, impulse.2))
+            .ok();
+    }
+    if proj.burn_ticks > 0 {
+        channels.ignite_tx.send((target.uuid, proj.burn_ticks)).ok();
+    }
 
     channels.arrow_stuck_tx.send(target.uuid).ok();
     to_remove.push(proj.entity_id);

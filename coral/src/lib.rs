@@ -94,6 +94,8 @@ pub struct Channels {
     pub entity_status_tx: Arc<Sender<EntityStatusBroadcast>>,
     pub world_effect_tx: Arc<Sender<WorldEffectEvent>>,
     pub arrow_stuck_tx: Arc<Sender<Uuid>>,
+    pub impulse_tx: Arc<Sender<(Uuid, f64, f64, f64)>>,
+    pub ignite_tx: Arc<Sender<(Uuid, u32)>>,
 }
 impl Channels {
     pub fn new() -> Self {
@@ -148,6 +150,8 @@ impl Channels {
             entity_status_tx: Arc::new(channel::<EntityStatusBroadcast>(256).0),
             world_effect_tx: Arc::new(channel::<WorldEffectEvent>(1000).0),
             arrow_stuck_tx: Arc::new(channel::<Uuid>(100).0),
+            impulse_tx: Arc::new(channel::<(Uuid, f64, f64, f64)>(100).0),
+            ignite_tx: Arc::new(channel::<(Uuid, u32)>(100).0),
         }
     }
 }

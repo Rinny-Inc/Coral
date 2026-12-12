@@ -6,10 +6,13 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     bounding_box::EntityBounds,
-    enchantment,
+    enchantment::{self, effect},
     entity_tracker::TrackedEntity,
     experience::{self, XpOrb},
-    items::{drop_physics::break_drop_velocity, drops::block_drop},
+    items::{
+        drop_physics::break_drop_velocity,
+        drops::{block_drop, fortune_applies},
+    },
     mining::{break_time_ticks, can_harvest},
     player::registry::next_entity_id,
     projectile::{Projectile, ProjectileKind, power_damage_rating, throw_origin},
@@ -26,6 +29,7 @@ use coral_world::blocks::{
     hinge::door_partner_y,
     placement_metadata,
 };
+use rand::RngExt;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
@@ -233,6 +237,13 @@ fn door_sides(facing: u8) -> ((i32, i32), (i32, i32)) {
     }
 }
 
+fn held_efficiency(state: &PlayerState) -> u8 {
+    state.inventory.slots[state.held_slot as usize]
+        .as_ref()
+        .map(|stack| enchantment::level_of(stack, enchantment::EFFICIENCY))
+        .unwrap_or(0)
+}
+
 async fn start_dig(dig: &PlayerDig, state: &mut PlayerState, ctx: &PlayCtx<'_>) -> Flow {
     let block = ctx.world.get(dig.x, dig.y, dig.z).await;
 
@@ -266,6 +277,7 @@ async fn start_dig(dig: &PlayerDig, state: &mut PlayerState, ctx: &PlayCtx<'_>) 
         block.id,
         in_water,
         state.was_on_ground,
+        held_efficiency(state),
     );
 
     state.breaking_block = Some((dig.x, dig.y as i32, dig.z));
@@ -307,6 +319,7 @@ async fn finish_dig(
             block.id,
             in_water,
             state.was_on_ground,
+            held_efficiency(state),
         );
         let elapsed = (state.tick_count - state.breaking_started_tick).max(0) as u32;
 
@@ -369,6 +382,17 @@ async fn finish_dig(
                 && let Some((drop_id, drop_count, drop_metadata)) =
                     block_drop(block.id, block.metadata)
             {
+                let fortune = state.inventory.slots[state.held_slot as usize]
+                    .as_ref()
+                    .map(|stack| enchantment::level_of(stack, enchantment::FORTUNE))
+                    .unwrap_or(0);
+                let drop_count = if fortune > 0 && fortune_applies(block.id) {
+                    let roll = rand::rng().random_range(0..fortune + 2);
+                    drop_count.saturating_mul(effect::fortune_multiplier(fortune, roll))
+                } else {
+                    drop_count
+                };
+
                 let drop_eid = next_entity_id();
                 let x = bx as f64 + 0.5;
                 let y = by as f64 + 0.5;
@@ -547,6 +571,14 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
                 .as_ref()
                 .map(|stack| enchantment::level_of(stack, enchantment::POWER))
                 .unwrap_or(0);
+            let punch = bow
+                .as_ref()
+                .map(|stack| enchantment::level_of(stack, enchantment::PUNCH))
+                .unwrap_or(0);
+            let flaming = bow
+                .as_ref()
+                .map(|stack| enchantment::level_of(stack, enchantment::FLAME) > 0)
+                .unwrap_or(false);
             let infinite = bow
                 .as_ref()
                 .map(|stack| enchantment::level_of(stack, enchantment::INFINITY) > 0)
@@ -570,6 +602,12 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
                 ticks_in_ground: None,
                 free_shot,
                 damage_rating: power_damage_rating(power_level),
+                knockback_strength: punch,
+                burn_ticks: if flaming {
+                    effect::FLAME_TARGET_BURN_TICKS
+                } else {
+                    0
+                },
             };
 
             ctx.projectiles.write().await.push(proj.clone());

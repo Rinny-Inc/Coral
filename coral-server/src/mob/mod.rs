@@ -4,10 +4,7 @@ use coral_types::MobDeath;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::{
-    bounding_box::{BoundingBox, EntityBounds},
-    mob::ai::roll_drops,
-};
+use crate::bounding_box::{BoundingBox, EntityBounds};
 
 pub mod ai;
 
@@ -105,6 +102,14 @@ impl MobType {
             MobType::Spider => &[(287, 0, 2), (375, 0, 1)], // string, spider eye
             MobType::Creeper => &[(289, 0, 2)],          // gunpowder
         }
+    }
+
+    pub fn is_undead(&self) -> bool {
+        matches!(self, MobType::Zombie | MobType::Skeleton)
+    }
+
+    pub fn is_arthropod(&self) -> bool {
+        matches!(self, MobType::Spider)
     }
 
     pub fn xp_on_death(&self) -> i32 {
@@ -246,8 +251,16 @@ impl Default for MobRegistry {
 }
 
 pub async fn kill(registry: &MobRegistry, entity_id: i32) -> Option<MobDeath> {
+    kill_with_looting(registry, entity_id, 0).await
+}
+
+pub async fn kill_with_looting(
+    registry: &MobRegistry,
+    entity_id: i32,
+    looting: u8,
+) -> Option<MobDeath> {
     let mob = registry.remove(entity_id).await?;
-    let drops = roll_drops(mob.mob_type.clone());
+    let drops = ai::roll_drops_with_looting(mob.mob_type.clone(), looting);
     Some((
         mob.entity_id,
         mob.x,

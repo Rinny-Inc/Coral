@@ -236,10 +236,16 @@ fn wander(mob: &mut Mob) {
 }
 
 pub fn roll_drops(mob_type: MobType) -> Vec<(i16, u8)> {
+    roll_drops_with_looting(mob_type, 0)
+}
+
+pub fn roll_drops_with_looting(mob_type: MobType, looting: u8) -> Vec<(i16, u8)> {
+    let extra = crate::enchantment::effect::looting_extra_max(looting);
     mob_type
         .drops()
         .iter()
-        .filter_map(|&(item_id, min, max)| {
+        .map(|&(item_id, min, max)| (item_id, min, max.saturating_add(extra)))
+        .filter_map(|(item_id, min, max)| {
             let count = if max > min {
                 min + (rand::random::<u32>() % ((max - min + 1) as u32)) as u8
             } else {

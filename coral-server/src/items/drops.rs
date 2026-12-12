@@ -183,6 +183,21 @@ impl DroppedItems {
     }
 }
 
+pub fn fortune_applies(block_id: u8) -> bool {
+    matches!(
+        block_id,
+        blocks::COAL_ORE
+            | blocks::DIAMOND_ORE
+            | blocks::EMERALD_ORE
+            | blocks::LAPIS_ORE
+            | blocks::REDSTONE_ORE
+            | blocks::LIT_REDSTONE_ORE
+            | blocks::QUARTZ_ORE
+            | blocks::GLOWSTONE
+            | blocks::MELON_BLOCK
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

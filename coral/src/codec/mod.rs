@@ -35,6 +35,7 @@ use coral_world::spawn::{self, SpawnPos};
 use coral_world::world::World;
 use flate2::{Compress, Compression, FlushCompress, Status};
 use futures::SinkExt;
+use rand::RngExt;
 use tokio::net::TcpStream;
 use tokio::sync::{RwLock, broadcast::Sender};
 use tokio_util::codec::{Decoder, Encoder, Framed};
@@ -480,7 +481,24 @@ impl PlayerState {
             return false;
         };
 
-        slot.metadata += cost;
+        let unbreaking =
+            coral_server::enchantment::level_of(slot, coral_server::enchantment::UNBREAKING);
+        if unbreaking > 0 {
+            let mut spent = 0;
+            for _ in 0..cost.max(0) {
+                let roll = rand::rng().random_range(0..=unbreaking);
+                if coral_server::enchantment::effect::unbreaking_spends_durability(unbreaking, roll)
+                {
+                    spent += 1;
+                }
+            }
+            if spent == 0 {
+                return false;
+            }
+            slot.metadata += spent;
+        } else {
+            slot.metadata += cost;
+        }
         if slot.metadata >= max_dur {
             self.inventory.slots[slot_idx] = None;
             self.held_item = item_registry.resolve(EMPTY_SLOT);

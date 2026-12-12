@@ -47,6 +47,8 @@ pub struct Projectile {
     pub ticks_in_ground: Option<u32>,
     pub free_shot: bool,
     pub damage_rating: f64,
+    pub knockback_strength: u8,
+    pub burn_ticks: u32,
 }
 
 #[derive(Debug, Clone, Copy)]

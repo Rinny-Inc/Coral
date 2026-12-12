@@ -10,10 +10,11 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     effects::EffectKind,
+    enchantment::{self, effect},
     entity_tracker::TrackedEntity,
     experience::XpOrb,
     items::armor::{apply_armor_reduction, total_defense},
-    mob::kill,
+    mob::{MobType, kill_with_looting},
     player::registry::next_entity_id,
 };
 use coral_types::{GameMode, dist3};
@@ -257,7 +258,17 @@ pub(in crate::codec::state::play) async fn use_entity(
                         .map(|e| 0.5 * (e.amplifier + 1) as f32)
                         .unwrap_or(0.0);
 
+                    let weapon = state.inventory.slots[state.held_slot as usize].clone();
+                    let level = |id: i16| {
+                        weapon
+                            .as_ref()
+                            .map(|stack| enchantment::level_of(stack, id))
+                            .unwrap_or(0)
+                    };
+                    let sharpness = effect::sharpness_damage(level(enchantment::SHARPNESS));
+
                     let base_damage = ctx.item_registry.attack_damage(state.held_item.id())
+                        + sharpness
                         + strength_bonus
                         - weakness_penalty;
                     let is_critical = !me.on_ground && state.fall_distance > 0.0;
@@ -285,7 +296,7 @@ pub(in crate::codec::state::play) async fn use_entity(
                     let new_health = (target.health - damage).max(0.0);
 
                     ctx.player_registry
-                        .update_health(&state.uuid, new_health, state.food, state.food_saturation)
+                        .update_health(&target.uuid, new_health, state.food, state.food_saturation)
                         .await;
 
                     if new_health <= 0.0 {
@@ -339,6 +350,22 @@ pub(in crate::codec::state::play) async fn use_entity(
                         ))
                         .ok();
 
+                    if let Some(impulse) = effect::knockback_impulse(
+                        level(enchantment::KNOCKBACK),
+                        target.x - me.x,
+                        target.z - me.z,
+                    ) {
+                        ctx.channels
+                            .impulse_tx
+                            .send((target.uuid, impulse.0, impulse.1, impulse.2))
+                            .ok();
+                    }
+
+                    let fire_aspect = effect::fire_aspect_ticks(level(enchantment::FIRE_ASPECT));
+                    if fire_aspect > 0 {
+                        ctx.channels.ignite_tx.send((target.uuid, fire_aspect)).ok();
+                    }
+
                     let broke = state.damage_item(2, ctx.item_registry);
                     state
                         .sync_held_slot_after_damage(
@@ -380,6 +407,22 @@ pub(in crate::codec::state::play) async fn use_entity(
     Flow::Continue
 }
 
+fn weapon_damage_bonus(state: &PlayerState, mob_type: &MobType) -> f32 {
+    let Some(weapon) = state.inventory.slots[state.held_slot as usize].as_ref() else {
+        return 0.0;
+    };
+    let level = |id: i16| enchantment::level_of(weapon, id);
+
+    let mut bonus = effect::sharpness_damage(level(enchantment::SHARPNESS));
+    if mob_type.is_undead() {
+        bonus += effect::damage_type_bonus(level(enchantment::SMITE));
+    }
+    if mob_type.is_arthropod() {
+        bonus += effect::damage_type_bonus(level(enchantment::BANE_OF_ARTHROPODS));
+    }
+    bonus
+}
+
 async fn attack_mob(target_entity_id: i32, state: &mut PlayerState, ctx: &PlayCtx<'_>) -> Flow {
     let Some(mob) = ctx.mob_registry.get(target_entity_id).await else {
         return Flow::Continue;
@@ -409,8 +452,10 @@ async fn attack_mob(target_entity_id: i32, state: &mut PlayerState, ctx: &PlayCt
         .find(|e| e.kind == EffectKind::Weakness)
         .map(|e| 0.5 * (e.amplifier + 1) as f32)
         .unwrap_or(0.0);
-    let base =
-        ctx.item_registry.attack_damage(state.held_item.id()) + strength_bonus - weakness_penalty;
+    let base = ctx.item_registry.attack_damage(state.held_item.id())
+        + weapon_damage_bonus(state, &mob.mob_type)
+        + strength_bonus
+        - weakness_penalty;
     let critical = !me.on_ground && state.fall_distance > 0.0;
     let damage = base.max(0.0) * if critical { 1.5 } else { 1.0 };
 
@@ -423,7 +468,17 @@ async fn attack_mob(target_entity_id: i32, state: &mut PlayerState, ctx: &PlayCt
         .send((target_entity_id, EntityStatusType::HurtAnimation as u8))
         .ok();
 
-    if died && let Some(death) = kill(ctx.mob_registry, target_entity_id).await {
+    if died
+        && let Some(death) = kill_with_looting(
+            ctx.mob_registry,
+            target_entity_id,
+            state.inventory.slots[state.held_slot as usize]
+                .as_ref()
+                .map(|stack| enchantment::level_of(stack, enchantment::LOOTING))
+                .unwrap_or(0),
+        )
+        .await
+    {
         ctx.channels.mob_death_tx.send(death).ok();
     }
     Flow::Continue

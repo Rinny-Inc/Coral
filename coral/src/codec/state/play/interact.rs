@@ -113,6 +113,8 @@ async fn spawn_projectile(
         ticks_in_ground: None,
         free_shot: false,
         damage_rating: 0.0,
+        knockback_strength: 0,
+        burn_ticks: 0,
     };
     projectiles.write().await.push(proj.clone());
     channels
@@ -198,6 +200,8 @@ pub async fn try_with_item(
                     ticks_in_ground: None,
                     free_shot: false,
                     damage_rating: 0.0,
+                    knockback_strength: 0,
+                    burn_ticks: 0,
                 };
                 projectiles.write().await.push(proj.clone());
                 channels
