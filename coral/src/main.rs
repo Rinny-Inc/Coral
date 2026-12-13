@@ -12,7 +12,7 @@ use coral_protocol::packets::PacketRegistry;
 use coral_types::{BreakAnimation, EquipmentUpdate, ItemInfo, ItemPickup, SoundEffect};
 use rsa::PrivateKey;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{RwLock, broadcast::channel},
 };
 
@@ -267,11 +267,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         let (socket, _) = listener.accept().await?;
+        tune_socket(&socket);
         let ctx = ctx.clone();
 
         tokio::spawn(async move {
             codec::process(socket, ctx).await;
         });
+    }
+}
+
+fn tune_socket(socket: &TcpStream) {
+    if let Err(e) = socket.set_nodelay(true) {
+        tracing::warn!("[Network] could not disable Nagle: {e}");
+    }
+
+    let reference = socket2::SockRef::from(socket);
+    let tos = socket
+        .peer_addr()
+        .map(|addr| addr.is_ipv4())
+        .unwrap_or(true);
+    let set = if tos {
+        reference.set_tos_v4(0x18)
+    } else {
+        reference.set_tclass_v6(0x18)
+    };
+
+    if let Err(e) = set {
+        tracing::warn!("[Network] could not set the traffic class: {e}");
     }
 }
 
