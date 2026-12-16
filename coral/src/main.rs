@@ -286,20 +286,16 @@ fn tune_socket(socket: &TcpStream) {
     if let Err(e) = socket.set_nodelay(true) {
         tracing::warn!("[Network] could not disable Nagle: {e}");
     }
-
     let reference = socket2::SockRef::from(socket);
-    let tos = socket
-        .peer_addr()
-        .map(|addr| addr.is_ipv4())
-        .unwrap_or(true);
-    let set = if tos {
-        reference.set_tos_v4(0x18)
-    } else {
-        reference.set_tclass_v6(0x18)
-    };
 
-    if let Err(e) = set {
-        tracing::warn!("[Network] could not set the traffic class: {e}");
+    let Ok(addr) = socket.peer_addr() else {
+        return;
+    };
+    if !addr.is_ipv4() {
+        return;
+    }
+    if let Err(e) = reference.set_tos_v4(0x18) {
+        tracing::warn!("[Network] could not set IPv4 traffic class: {e}");
     }
 }
 
