@@ -80,6 +80,7 @@ mod state;
 
 pub struct Codec {
     pub registry: Arc<PacketRegistry>,
+    pub pending_writes: u32,
     pub state: EnumProtocol,
     pub encryption: Option<Encryption>,
     compression_threshold: i32,
@@ -251,6 +252,7 @@ impl<P: PacketOut> Encoder<P> for Codec {
     type Error = std::io::Error;
 
     fn encode(&mut self, item: P, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        self.pending_writes = self.pending_writes.saturating_add(1);
         let mut writer = Writer::with_buffer(std::mem::take(&mut self.encode_buf));
         item.encode(&mut writer)?;
 
@@ -289,10 +291,19 @@ impl<P: PacketOut> Encoder<P> for Codec {
 }
 
 async fn send_packet<P: PacketOut + 'static>(framed: &mut Framed<TcpStream, Codec>, packet: P) {
-    if let Err(e) = framed.send(packet).await
+    if let Err(e) = framed.feed(packet).await
         && !is_normal_disconnect(&e)
     {
-        tracing::error!("Failed to cleanly dispatch packet frame: {e}");
+        tracing::error!("Failed to cleanly buffer packet frame: {e}");
+    }
+}
+
+async fn flush_packets(framed: &mut Framed<TcpStream, Codec>) {
+    framed.codec_mut().pending_writes = 0;
+    if let Err(e) = <Framed<TcpStream, Codec> as SinkExt<PlayDisconnect>>::flush(framed).await
+        && is_normal_disconnect(&e)
+    {
+        tracing::error!("Failed to cleanly flush packet frames: {e}");
     }
 }
 
@@ -860,6 +871,7 @@ impl PlayerState {
 pub async fn process(socket: TcpStream, ctx: ServerContext) {
     let codec = Codec {
         registry: ctx.packet_registry.clone(),
+        pending_writes: 0,
         state: EnumProtocol::Handshaking,
         encryption: None,
         compression_threshold: -1,
@@ -930,8 +942,9 @@ async fn kick(framed: &mut Framed<TcpStream, Codec>, reason: &str) {
         EnumProtocol::Play => {
             send_packet(framed, PlayDisconnect::new(reason)).await;
         }
-        _ => {}
+        _ => return,
     }
+    flush_packets(framed).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1521,6 +1534,7 @@ mod encode_tests {
     fn codec(compression_threshold: i32, encrypted: bool) -> Codec {
         Codec {
             registry: Arc::new(PacketRegistry::new()),
+            pending_writes: 0,
             state: EnumProtocol::Play,
             encryption: encrypted.then(|| Encryption::new(&[7u8; 16])),
             compression_threshold,
@@ -1726,6 +1740,7 @@ mod decode_tests {
     fn codec(compression_threshold: i32) -> Codec {
         Codec {
             registry: Arc::new(PacketRegistry::new()),
+            pending_writes: 0,
             state: EnumProtocol::Play,
             encryption: None,
             compression_threshold,

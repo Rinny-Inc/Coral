@@ -35,7 +35,10 @@ use coral_server::{
         physics::{ItemMotion, step as item_step},
     },
     mob::{MobRegistry, ai::tick_mob, kill},
-    player::registry::{NearbyPlayer, PlayerPositions, PlayerRegistry, next_entity_id},
+    player::{
+        Player,
+        registry::{NearbyPlayer, PlayerPositions, PlayerRegistry, next_entity_id},
+    },
     projectile::{
         self, ARROW_GROUND_LIFETIME_TICKS, ENDER_EYE_DROP_IN_FIVE, Flight, LARGE_FIREBALL_DAMAGE,
         LARGE_FIREBALL_POWER, OWNER_GRACE_TICKS, Projectile, ProjectileKind, SMALL_FIREBALL_DAMAGE,
@@ -139,10 +142,13 @@ async fn prepare_tile_entity_save(
     world: &World,
     tile_entities: &RwLock<TileEntityStore>,
 ) -> HashMap<(i32, i32), Vec<NbtTag>> {
+    let mut wanted: HashSet<(i32, i32)> = world.blocks.dirty_chunks.read().await.clone();
+
     let (by_chunk, changed) = {
         let mut all_tiles = tile_entities.write().await;
-        let by_chunk = tile_entity_nbt_by_chunk(&all_tiles);
         let changed = all_tiles.take_dirty();
+        wanted.extend(changed.iter().copied());
+        let by_chunk = tile_entity_nbt_by_chunk(&all_tiles, &wanted);
         (by_chunk, changed)
     };
     for (cx, cz) in changed {
@@ -152,9 +158,13 @@ async fn prepare_tile_entity_save(
     by_chunk
 }
 
-fn tile_entity_nbt_by_chunk(store: &TileEntityStore) -> HashMap<(i32, i32), Vec<NbtTag>> {
+fn tile_entity_nbt_by_chunk(
+    store: &TileEntityStore,
+    wanted: &HashSet<(i32, i32)>,
+) -> HashMap<(i32, i32), Vec<NbtTag>> {
     store
         .chunks()
+        .filter(|(chunk, _)| wanted.contains(chunk))
         .map(|(chunk, tiles)| {
             let nbt = tiles
                 .iter()
@@ -391,7 +401,13 @@ pub fn spawn_world_save_task(
         }
     });
 }
-pub fn spawn_chunk_cache_cleanup_task(world: Arc<World>) {
+pub fn spawn_chunk_cache_cleanup_task(
+    world: Arc<World>,
+    player_registry: Arc<PlayerRegistry>,
+    tile_entities: Arc<RwLock<TileEntityStore>>,
+    server_loaded_chunks: Arc<RwLock<HashSet<(i32, i32)>>>,
+    view_distance: i32,
+) {
     tokio::spawn(async move {
         let mut interval = interval(Duration::from_secs(60));
         loop {
@@ -400,8 +416,71 @@ pub fn spawn_chunk_cache_cleanup_task(world: Arc<World>) {
                 .blocks
                 .evict_stale_chunks(Duration::from_secs(120))
                 .await;
+            forget_unreachable_chunks(
+                &player_registry,
+                &tile_entities,
+                &server_loaded_chunks,
+                view_distance,
+            )
+            .await;
         }
     });
+}
+
+fn reachable_chunks(players: &[Player], view_distance: i32) -> HashSet<(i32, i32)> {
+    let margin = view_distance + 2;
+    let mut live = HashSet::new();
+    for p in players {
+        let (pcx, pcz) = ((p.x.floor() as i32) >> 4, (p.z.floor() as i32) >> 4);
+        for cx in (pcx - margin)..=(pcx + margin) {
+            for cz in (pcz - margin)..=(pcz + margin) {
+                live.insert((cx, cz));
+            }
+        }
+    }
+    live
+}
+
+async fn forget_unreachable_chunks(
+    player_registry: &Arc<PlayerRegistry>,
+    tile_entities: &Arc<RwLock<TileEntityStore>>,
+    server_loaded_chunks: &Arc<RwLock<HashSet<(i32, i32)>>>,
+    view_distance: i32,
+) {
+    let live = reachable_chunks(&player_registry.get_all().await, view_distance);
+
+    let (forgotten_chunks, forgotten_tiles) = {
+        let mut store = tile_entities.write().await;
+        let mut chunks = 0usize;
+        let mut tiles = 0usize;
+        for chunk in store.loaded_chunks() {
+            if live.contains(&chunk) || store.is_chunk_dirty(&chunk) {
+                continue;
+            }
+            let dropped = store.forget_chunk(chunk);
+            if dropped > 0 {
+                chunks += 1;
+                tiles += dropped;
+            }
+        }
+        (chunks, tiles)
+    };
+
+    let dropped_marks = {
+        let mut loaded = server_loaded_chunks.write().await;
+        let before = loaded.len();
+        loaded.retain(|chunk| live.contains(chunk));
+        before - loaded.len()
+    };
+
+    if forgotten_tiles > 0 || dropped_marks > 0 {
+        tracing::debug!(
+            "[World] Forgot {} tile entities in {} chunks, and {} chunk marks",
+            forgotten_tiles,
+            forgotten_chunks,
+            dropped_marks
+        );
+    }
 }
 
 const PEARL_FALL_DAMAGE: f32 = 5.0;
@@ -1898,5 +1977,66 @@ async fn tick_reed(world: &Arc<World>, x: i32, y: u8, z: i32, block: Block) {
             world.set_quiet(x, y, z, reset).await;
             world.set(x, y.saturating_add(1), z, grown).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod reachability_tests {
+    use super::*;
+    use coral_types::GameMode;
+
+    fn player_at(x: f64, z: f64) -> Player {
+        Player::new(
+            1,
+            uuid::Uuid::nil(),
+            "p".to_string(),
+            vec![],
+            x,
+            4.0,
+            z,
+            0.0,
+            0.0,
+            GameMode::Survival,
+            20.0,
+            20,
+            5.0,
+            0,
+            0,
+        )
+    }
+
+    #[test]
+    fn nobody_online_reaches_nothing() {
+        assert!(reachable_chunks(&[], 10).is_empty());
+    }
+
+    #[test]
+    fn one_player_reaches_a_square_two_past_the_view_distance() {
+        let live = reachable_chunks(&[player_at(0.5, 0.5)], 10);
+
+        assert_eq!(live.len(), 25 * 25);
+        assert!(live.contains(&(0, 0)));
+        assert!(
+            live.contains(&(12, 12)),
+            "the far corner is still reachable"
+        );
+        assert!(!live.contains(&(13, 0)), "one chunk past the margin is not");
+    }
+
+    #[test]
+    fn a_chunk_is_reachable_if_any_player_is_near_it() {
+        let live = reachable_chunks(&[player_at(0.5, 0.5), player_at(1600.5, 0.5)], 10);
+
+        assert!(live.contains(&(0, 0)));
+        assert!(live.contains(&(100, 0)), "the second player's own chunk");
+        assert!(!live.contains(&(50, 0)), "the gap between them is not");
+    }
+
+    #[test]
+    fn a_player_west_of_the_origin_reaches_their_own_chunk() {
+        let live = reachable_chunks(&[player_at(-1.0, -1.0)], 0);
+
+        assert!(live.contains(&(-1, -1)));
+        assert_eq!(live.len(), 5 * 5);
     }
 }

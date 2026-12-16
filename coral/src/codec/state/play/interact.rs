@@ -9,7 +9,7 @@ use coral_protocol::packets::play::{
         ChatMessageOut,
         builder::{ChatBuilder, ChatColor},
     },
-    entity::{EntityAnimationType, TileEntity, UseBed},
+    entity::{EntityAnimationType, TileEntity, UseBed, block_entity_action},
     inventory::{ItemStack, SignEditorOpen},
 };
 use coral_server::{
@@ -52,6 +52,10 @@ use crate::{
 };
 
 const RAY_MAX_BLOCKS: usize = 6;
+
+fn sixteenth_turn(yaw: f32) -> u8 {
+    (((yaw / 22.5) + 0.5).floor() as i32 & 15) as u8
+}
 
 async fn throw_projectile(
     state: &PlayerState,
@@ -386,6 +390,130 @@ pub async fn try_with_item_on_block(
                     63,
                 ))
                 .ok();
+            return true;
+        }
+        items::SKULL => {
+            let Some(face) = &place.face else {
+                return false;
+            };
+            if *face as u8 == 0 {
+                return false;
+            }
+            let on_wall = matches!(*face as u8, 2..=5);
+            let meta = if on_wall { *face as u8 } else { 1u8 };
+            let (tx, ty, tz) = face.to_placement(place.x, place.y as i32, place.z);
+
+            if !world.get(tx, ty as u8, tz).await.is_air() {
+                return false;
+            }
+
+            let yaw = player_registry
+                .get(&state.uuid)
+                .await
+                .map(|p| p.yaw)
+                .unwrap_or(0.0);
+            let skull_type = state.inventory.slots[state.held_slot as usize]
+                .as_ref()
+                .map(|stack| stack.metadata.clamp(0, 4) as u8)
+                .unwrap_or(0);
+
+            world
+                .set(tx, ty as u8, tz, Block::new(blocks::SKULL, meta))
+                .await;
+
+            let skull = TileEntity::Skull {
+                skull_type,
+                rotation: if on_wall { 0 } else { sixteenth_turn(yaw) },
+            };
+            tile_entities
+                .write()
+                .await
+                .insert((tx, ty, tz), skull.clone());
+            channels
+                .block_entity_tx
+                .send((tx, ty, tz, block_entity_action::SKULL, skull))
+                .ok();
+
+            if state.gamemode == GameMode::Survival {
+                state
+                    .consume_held_one(framed, player_registry, item_registry, channels)
+                    .await;
+            }
+            return true;
+        }
+        items::BANNER => {
+            let Some(face) = &place.face else {
+                return false;
+            };
+            if *face as u8 == 0 {
+                return false;
+            }
+
+            let on_wall = matches!(*face as u8, 2..=5);
+            let (block_id, meta) = if on_wall {
+                (blocks::WALL_BANNER, *face as u8)
+            } else {
+                let yaw = player_registry
+                    .get(&state.uuid)
+                    .await
+                    .map(|p| p.yaw)
+                    .unwrap_or(0.0);
+                (blocks::STANDING_BANNER, sixteenth_turn(yaw))
+            };
+            let (tx, ty, tz) = face.to_placement(place.x, place.y as i32, place.z);
+
+            if !world.get(tx, ty as u8, tz).await.is_air() {
+                return false;
+            }
+
+            let held = state.inventory.slots[state.held_slot as usize].clone();
+            let base = held.as_ref().map(|s| s.metadata as i32).unwrap_or(0);
+            let patterns = held
+                .as_ref()
+                .and_then(|s| s.nbt.as_ref())
+                .and_then(|tag| tag.get("BlockEntityTag"))
+                .and_then(|tag| tag.get("Patterns"))
+                .cloned();
+
+            world
+                .set(tx, ty as u8, tz, Block::new(block_id, meta))
+                .await;
+
+            let banner = TileEntity::Banner { base, patterns };
+            tile_entities
+                .write()
+                .await
+                .insert((tx, ty, tz), banner.clone());
+            channels
+                .block_entity_tx
+                .send((tx, ty, tz, block_entity_action::BANNER, banner))
+                .ok();
+
+            if state.gamemode == GameMode::Survival {
+                state
+                    .consume_held_one(framed, player_registry, item_registry, channels)
+                    .await;
+            }
+            return true;
+        }
+        items::STRING => {
+            let Some(face) = &place.face else {
+                return false;
+            };
+            let (tx, ty, tz) = face.to_placement(place.x, place.y as i32, place.z);
+
+            if !world.get(tx, ty as u8, tz).await.is_air() {
+                return false;
+            }
+            world
+                .set(tx, ty as u8, tz, Block::new(blocks::TRIPWIRE, 0))
+                .await;
+
+            if state.gamemode == GameMode::Survival {
+                state
+                    .consume_held_one(framed, player_registry, item_registry, channels)
+                    .await;
+            }
             return true;
         }
         items::SIGN => {

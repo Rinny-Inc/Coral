@@ -84,6 +84,25 @@ impl TileEntityStore {
         removed
     }
 
+    pub fn forget_chunk(&mut self, chunk: (i32, i32)) -> usize {
+        let Some(tiles) = self.by_chunk.remove(&chunk) else {
+            return 0;
+        };
+        for pos in tiles.keys() {
+            self.furnaces.remove(pos);
+        }
+        self.len -= tiles.len();
+        tiles.len()
+    }
+
+    pub fn is_chunk_dirty(&self, chunk: &(i32, i32)) -> bool {
+        self.dirty.contains(chunk)
+    }
+
+    pub fn loaded_chunks(&self) -> Vec<(i32, i32)> {
+        self.by_chunk.keys().copied().collect()
+    }
+
     pub fn get_or_insert(&mut self, pos: TilePos, default: TileEntity) -> &mut TileEntity {
         if !self.contains(&pos) {
             self.insert(pos, default);
@@ -401,5 +420,97 @@ mod tests {
 
         store.insert((4, 64, 5), sign("b"));
         assert_eq!(store.dirty_chunks().collect::<Vec<_>>(), vec![(0, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+    use coral_protocol::packets::play::entity::TileEntity;
+
+    fn sign(n: &str) -> TileEntity {
+        TileEntity::Sign {
+            lines: [n.to_string(), String::new(), String::new(), String::new()],
+        }
+    }
+
+    #[test]
+    fn forgetting_a_chunk_drops_its_entries_and_its_count() {
+        let mut store = TileEntityStore::new();
+        store.insert((1, 64, 1), sign("a"));
+        store.insert((2, 64, 2), sign("b"));
+        store.insert((100, 64, 100), sign("far"));
+        assert_eq!(store.len(), 3);
+
+        let dropped = store.forget_chunk((0, 0));
+
+        assert_eq!(dropped, 2, "both tiles in chunk 0,0");
+        assert_eq!(store.len(), 1);
+        assert!(store.get(&(1, 64, 1)).is_none());
+        assert!(
+            store.get(&(100, 64, 100)).is_some(),
+            "other chunks untouched"
+        );
+        assert_eq!(store.chunk_count(), 1);
+    }
+
+    #[test]
+    fn forgetting_a_chunk_does_not_mark_it_dirty() {
+        let mut store = TileEntityStore::new();
+        store.insert((1, 64, 1), sign("a"));
+        store.take_dirty();
+        assert!(!store.is_chunk_dirty(&(0, 0)));
+
+        store.forget_chunk((0, 0));
+
+        assert!(
+            !store.is_chunk_dirty(&(0, 0)),
+            "a forgotten chunk must not be queued for rewriting"
+        );
+        assert!(store.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn a_changed_chunk_reports_itself_dirty_so_it_is_not_evicted() {
+        let mut store = TileEntityStore::new();
+        store.take_dirty();
+        store.insert((5, 64, 5), sign("new"));
+
+        assert!(store.is_chunk_dirty(&(0, 0)));
+    }
+
+    #[test]
+    fn forgetting_a_chunk_that_holds_nothing_is_a_no_op() {
+        let mut store = TileEntityStore::new();
+        store.insert((1, 64, 1), sign("a"));
+
+        assert_eq!(store.forget_chunk((9, 9)), 0);
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn a_forgotten_furnace_leaves_the_tick_list() {
+        let mut store = TileEntityStore::new();
+        store.insert(
+            (3, 64, 3),
+            TileEntity::Furnace {
+                input: None,
+                fuel: None,
+                output: None,
+                burn_ticks: 0,
+                burn_ticks_total: 0,
+                cook_ticks: 0,
+                viewers: 0,
+            },
+        );
+        assert_eq!(store.furnace_count(), 1);
+
+        store.forget_chunk((0, 0));
+
+        assert_eq!(
+            store.furnace_count(),
+            0,
+            "a forgotten furnace is not ticked"
+        );
     }
 }

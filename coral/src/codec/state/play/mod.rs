@@ -19,7 +19,8 @@ use coral_protocol::packets::play::{
         ArmAnimation, CollectItem, DestroyEntities, EntityAction, EntityAnimation,
         EntityAnimationType, EntityEquipment, EntityHeadLook, EntityLook, EntityLookAndMove,
         EntityMetadata, EntityRelativeMove, EntityTeleport, EntityVelocity, MetadataValue,
-        SpawnExperienceOrb, SpawnObject, SpawnPlayer, TileEntity, UpdateSign, UseBed, UseEntity,
+        SpawnExperienceOrb, SpawnObject, SpawnPlayer, TileEntity, UpdateBlockEntity, UpdateSign,
+        UseBed, UseEntity,
     },
     explosion::Explosion,
     game::{
@@ -74,7 +75,7 @@ use tokio_util::codec::Framed;
 use crate::{
     ServerContext, SoundEffect,
     codec::{
-        Codec, PlayerState, is_normal_disconnect, kick, send_packet,
+        Codec, PlayerState, flush_packets, is_normal_disconnect, kick, send_packet,
         state::play::{
             handlers::{chat, entity, inventory},
             tile_entity_window::slot_tuple,
@@ -234,6 +235,7 @@ pub async fn play(
     let mut arrow_stuck_rx = channels.arrow_stuck_tx.subscribe();
     let mut impulse_rx = channels.impulse_tx.subscribe();
     let mut ignite_rx = channels.ignite_tx.subscribe();
+    let mut block_entity_rx = channels.block_entity_tx.subscribe();
 
     for mob in mob_registry.all().await {
         send_packet(
@@ -255,6 +257,12 @@ pub async fn play(
         )
         .await;
     }
+
+    const MAX_HOLD: Duration = Duration::from_millis(5);
+    let mut last_flush = Instant::now();
+
+    const INPUT_BURST: u8 = 8;
+    let mut input_budget = INPUT_BURST;
 
     let mut keep_alive_interval = interval(KEEP_ALIVE_INTERVAL); // 30 seconds is timed out
 
@@ -281,789 +289,14 @@ pub async fn play(
     };
 
     loop {
+        if framed.codec().pending_writes > 0 && last_flush.elapsed() >= MAX_HOLD {
+            flush_packets(framed).await;
+            last_flush = Instant::now();
+        }
+
         tokio::select! {
-            _ = keep_alive_interval.tick() => {
-                if keep_alive_action(state.last_sent_keep_alive) == KeepAliveAction::Timeout {
-                    if let Some((unanswered, sent_at)) = state.last_sent_keep_alive {
-                        tracing::info!("{} timed out after {:.0}s without answering keepalive {unanswered}", state.name, sent_at.elapsed().as_secs_f32());
-                    }
-                    kick(framed, "Timed out").await;
-                    break;
-                }
-                state.keep_alive_count += 1;
-                state.last_sent_keep_alive = Some((state.keep_alive_count, std::time::Instant::now()));
-                send_packet(framed, KeepAlive { id: state.keep_alive_count }).await;
-            }
-            Ok(is_restarting) = shutdown_rx.recv() => {
-                if is_restarting {
-                    kick(framed, "Server restarting.").await;
-                } else {
-                    kick(framed, "Server closed.").await;
-                }
-                break;
-            }
-            Ok(()) = tick_rx.recv() => {
-                state.tick_count += 1;
-
-                if state.is_dead {
-                    continue;
-                }
-                ticking::handle_tick(framed,
-                    state,
-                    &player_registry,
-                    &item_registry,
-                    &config,
-                    &item_spawn_times,
-                    &item_positions,
-                    &entity_tracker,
-                    &world,
-                    &projectiles,
-                    &channels,
-                ).await;
-            }
-            Ok((eid, x, y, z)) = bed_rx.recv() => {
-                if eid == state.entity_id || !state.has_chunk_at(x, z) {
-                    continue;
-                }
-                send_packet(framed, UseBed {
-                    entity_id: eid,
-                    x, y, z
-                }).await;
-            }
-            Ok(()) = wake_rx.recv() => {
-                if !state.is_sleeping {
-                    continue;
-                }
-                state.is_sleeping = false;
-                send_packet(framed, EntityAnimation {
-                    entity_id: state.entity_id,
-                    animation: EntityAnimationType::LeaveBed,
-                }).await;
-            }
-            Ok((predicted_by, id, x, y, z, ox, oy, oz, data, count, extra)) = particle_rx.recv() => {
-                if (predicted_by != 0 && state.entity_id == predicted_by) || !state.has_chunk_at_pos(x as f64, z as f64) {
-                    continue;
-                }
-                send_packet(framed, WorldParticles {
-                    particle_id: id,
-                    long_distance: false,
-                    x, y, z,
-                    offset_x: ox,
-                    offset_y: oy,
-                    offset_z: oz,
-                    particle_data: data,
-                    count,
-                    extra
-                }).await;
-            }
-            Ok((from, to, message)) = private_msg_rx.recv() => {
-                if state.name != to {
-                    continue;
-                }
-
-                state.last_message_from = Some(from.clone());
-
-                let json = ChatAppender::new()
-                    .push(ChatBuilder::new(format!("{} -> You: ", from))
-                        .color(ChatColor::Gray).italic())
-                    .push(ChatBuilder::new(&message).color(ChatColor::Gray).italic())
-                    .build();
-                send_packet(framed, ChatMessageOut::from_json(&json)).await;
-            }
-            Ok((x, y, z, viewers)) = chest_anim_rx.recv() => { // TODO: add block_id
-                if state.loaded_chunks.contains(&((x >> 4), (z >> 4))) {
-                    send_packet(framed, BlockAction {
-                        x, y, z,
-                        action_id: 1,
-                        action_param: viewers,
-                        block_type: 54, // TODO: do I need trapped chest id??
-                    }).await;
-                }
-            }
-            Ok((target_uuid, effect_id, amplifier, duration)) = splash_effect_rx.recv() => {
-                if target_uuid != state.uuid {
-                    continue;
-                }
-
-                let Some(kind) = EffectKind::from_id(effect_id) else {
-                    continue;
-                };
-
-                let pe = PotionEffect { kind, amplifier, duration_ticks: duration };
-                apply_potion_effect(framed, state, &player_registry, pe).await;
-            }
-            Ok((eid, owner_eid, kind, x, y, z, vx, vy, vz)) = projectile_spawn_rx.recv() => {
-                let object_type = kind.entity_id();
-
-                let (yaw, pitch) = projectile::rotation(vx, vy, vz);
-
-                send_packet(framed, SpawnObject {
-                    entity_id: eid,
-                    object_type,
-                    x, y, z,
-                    yaw: yaw.to_byte(), pitch: pitch.to_byte(),
-                    data: kind.spawn_data(owner_eid, eid),
-                    vx, vy, vz,
-                }).await;
-
-                if kind.sends_velocity_update() && (vx != 0.0 || vy != 0.0 || vz != 0.0) {
-                    send_packet(framed, EntityVelocity {
-                        entity_id: eid,
-                        vx, vy, vz
-                    }).await;
-                }
-
-                if let Some((index, flags)) = kind.spawn_metadata() {
-                    send_packet(framed, EntityMetadata {
-                        entity_id: eid,
-                        entries: vec![(index, MetadataValue::Byte(flags))]
-                    }).await;
-                }
-
-                if let ProjectileKind::Firework { .. } = kind {
-                    send_packet(framed, ItemEntityMetadata {
-                        entity_id: eid,
-                        index: ItemEntityMetadata::FIREWORK_INDEX,
-                        item_id: items::FIREWORKS,
-                        item_count: 1,
-                        item_damage: 0,
-                    }).await;
-                }
-            }
-            Ok((eid, x, y, z, yaw, pitch)) = projectile_move_rx.recv() => {
-                if !state.has_chunk_at_pos(x, z) {
-                    continue;
-                }
-                send_packet(framed, EntityTeleport {
-                    entity_id: eid,
-                    x, y, z,
-                    yaw, pitch,
-                    on_ground: false
-                }).await;
-            }
-            Ok(weather) = weather_rx.recv() => {
-                state.current_weather = weather.clone();
-                send_weather(framed, weather).await;
-            }
-            Ok(entity_ids) = despawn_rx.recv() => {
-                send_packet(framed, DestroyEntities {
-                    entity_ids
-                }).await;
-            }
-            Ok((eid, status)) = status_rx.recv() => {
-                send_packet(framed, EntityStatus {
-                    entity_id: eid,
-                    status,
-                }).await;
-            }
-            Ok(difficulty) = difficulty_rx.recv() => {
-                send_packet(framed, ServerDifficulty { difficulty }).await;
-            }
-            Ok((sound, x, y, z, volume, pitch)) = sound_rx.recv() => {
-                if !state.has_chunk_at_pos(x, z) {
-                    continue;
-                }
-                // TODO: filter sounds that are sent client side & skip sound maker
-                send_packet(framed, NamedSoundEffect {
-                    sound: sound.to_string(), x, y, z, volume, pitch
-                }).await;
-            }
-            Ok((collector_eid, _collector_uuid, item_eid)) = pickup_rx.recv() => {
-                send_packet(framed, CollectItem {
-                    collected_entity_id: item_eid,
-                    collector_entity_id: collector_eid,
-                }).await;
-                send_packet(framed, DestroyEntities {
-                    entity_ids: vec![item_eid]
-                }).await;
-            }
-            Ok((world_age, time_of_day)) = time_rx.recv() => {
-                world.time.store(time_of_day, Relaxed);
-                send_packet(framed, TimeUpdate {
-                    world_age,
-                    time_of_day
-                }).await;
-            }
-            Ok((eid, slot, item_id, count, metadata)) = equip_rx.recv() => {
-                if eid == state.entity_id {
-                    continue;
-                }
-                send_packet(framed, EntityEquipment {
-                    entity_id: eid,
-                    slot,
-                    item_id,
-                    count,
-                    metadata
-                }).await;
-            }
-            Ok((eid, vx, vy, vz)) = velocity_broadcast_rx.recv() => {
-                if eid == state.entity_id {
-                    continue;
-                }
-                send_packet(framed, EntityVelocity {
-                    entity_id: eid,
-                    vx, vy, vz
-                }).await;
-            }
-            Ok(pos) = furnace_update_rx.recv() => {
-                if let Some(WindowType::Furnace { window_id, pos: open_pos }) = &state.open_window
-                    && *open_pos == pos
-                {
-                    let window_id = *window_id;
-                    if let Some(TileEntity::Furnace { input, fuel, output, burn_ticks, burn_ticks_total, cook_ticks, .. }) =
-                        tile_entities.read().await.get(&pos)
-                    {
-                        send_packet(framed, WindowProperty { window_id, property: 0, value: *burn_ticks }).await;
-                        send_packet(framed, WindowProperty { window_id, property: 1, value: (*burn_ticks_total).max(1) }).await;
-                        send_packet(framed, WindowProperty { window_id, property: 2, value: *cook_ticks }).await;
-                        send_packet(framed, WindowProperty { window_id, property: 3, value: 200 }).await;
-
-                        let slots = vec![slot_tuple(input), slot_tuple(fuel), slot_tuple(output)];
-                        let mut all_slots = slots;
-                        for item in state.inventory.slots.iter().take(36).skip(9) {
-                            all_slots.push(slot_tuple(item));
-                        }
-                        for item in state.inventory.slots.iter().take(9) {
-                            all_slots.push(slot_tuple(item));
-                        }
-                        send_packet(framed, WindowItems { window_id, slots: all_slots }).await;
-                    }
-                }
-            }
-
-            Ok((eid, status)) = entity_status_rx.recv() => {
-                let status = match status {
-                    3 => EntityStatusType::DeadAnimation,
-                    6 => EntityStatusType::TameFailed,
-                    7 => EntityStatusType::TameSuccess,
-                    17 => EntityStatusType::FireworkExplode,
-                    _ => EntityStatusType::HurtAnimation,
-                };
-                send_packet(framed, EntityStatus { entity_id: eid, status }).await;
-            }
-            Ok((eid, mob_type, x, y, z, yaw, pitch, head_yaw, health)) = mob_spawn_rx.recv() => {
-                if !state.has_chunk_at_pos(x, z) {
-                    continue;
-                }
-                send_packet(framed, SpawnMob {
-                    entity_id: eid,
-                    mob_type,
-                    x, y, z,
-                    yaw, pitch, head_yaw,
-                    vx: 0.0, vy: 0.0, vz: 0.0,
-                    metadata_entries: vec![(6, MetadataValue::Float(health))],
-                }).await;
-            }
-            Ok((eid, x, y, z, yaw, pitch, head_yaw, on_ground)) = mob_move_rx.recv() => {
-                if !state.has_chunk_at_pos(x, z) {
-                    continue;
-                }
-                send_packet(framed, EntityTeleport {
-                    entity_id: eid,
-                    x, y, z,
-                    yaw, pitch,
-                    on_ground,
-                }).await;
-                send_packet(framed, EntityHeadLook {
-                    entity_id: eid,
-                    head_yaw,
-                }).await;
-            }
-            Ok((target, damage, attacker_eid)) = mob_attack_rx.recv() => {
-                if target != state.uuid {
-                    continue;
-                }
-                let health = (state.health - damage).max(0.0);
-                state.health = health;
-                if let Some(player) = ctx.player_registry.get(&state.uuid).await {
-                    ctx.player_registry.update_health(&state.uuid, health, player.food, player.food_saturation).await;
-                    send_packet(framed, UpdateHealth {
-                        health,
-                        food: player.food,
-                        food_saturation: player.food_saturation,
-                    }).await;
-                }
-                send_packet(framed, EntityStatus {
-                    entity_id: attacker_eid,
-                    status: EntityStatusType::HurtAnimation,
-                }).await;
-            }
-
-            Ok((eid, object_type, data, x, y, z, vx, vy, vz)) = falling_spawn_rx.recv() => {
-                if !state.has_chunk_at_pos(x, z) {
-                    continue;
-                }
-                send_packet(framed, SpawnObject {
-                    entity_id: eid,
-                    object_type,
-                    x, y, z,
-                    yaw: 0, pitch: 0,
-                    data,
-                    vx, vy, vz,
-                }).await;
-
-                if data <= 0 && (vx != 0.0 || vy != 0.0 || vz != 0.0) {
-                    send_packet(framed, EntityVelocity {
-                        entity_id: eid,
-                        vx, vy, vz,
-                    }).await;
-                }
-            }
-            Ok((eid, x, y, z)) = falling_move_rx.recv() => {
-                if !state.has_chunk_at_pos(x, z) {
-                    continue;
-                }
-                send_packet(framed, EntityTeleport {
-                    entity_id: eid,
-                    x, y, z,
-                    yaw: 0.0, pitch: 0.0,
-                    on_ground: false
-                }).await;
-            }
-
-            Ok(blast) = explosion_rx.recv() => {
-                let (px, py, pz) = state.last_position;
-                let (dx, dy, dz) = (px - blast.x, py - blast.y, pz - blast.z);
-                if dx * dx + dy * dy + dz * dz <= 64.0 {
-                    let records = Explosion::records_from(
-                        blast.x,
-                        blast.y,
-                        blast.z,
-                        blast.destroyed.iter().copied()
-                    );
-                    let motion = blast.motion.get(&state.uuid).copied().unwrap_or((0.0, 0.0, 0.0));
-                    send_packet(framed, Explosion {
-                        x: blast.x,
-                        y: blast.y,
-                        z: blast.z,
-                        power: blast.power,
-                        records,
-                        motion
-                    }).await;
-                }
-            }
-
-            Ok(mv) = pos_rx.recv() => {
-                if mv.entity_id == state.entity_id {
-                    continue;
-                }
-                let (my_x, _, my_z) = state.last_position;
-                if !entity_tracker::within_tracking_range(mv.x, mv.z, my_x, my_z, config.tracking.player) {
-                    continue;
-                }
-
-                // particles
-                /*let was_on_ground = player_registry.get(&state.uuid).await
-                    .map(|p| p.on_ground)
-                    .unwrap_or(true);
-
-                    if state.was_on_ground && !was_on_ground {
-                        let land_block = world.get(
-                            my_x.floor() as i32,
-                            (my_y.floor() as i32 - 1).max(0) as u8,
-                            my_z.floor() as i32,
-                        ).await;
-
-                        if !land_block.is_air() {
-                            channels.particle_tx.send((
-                                state.entity_id,
-                                37,
-                                my_x as f32,
-                                my_y as f32,
-                                my_z as f32,
-                                0.3, 0.0, 0.3,
-                                land_block.id as f32,
-                                6,
-                                [land_block.id as i32 | ((land_block.metadata as i32) << 12), 0]
-                            )).ok();
-                        }
-                    }
-
-                    let is_sprinting = player_registry.get(&state.uuid).await
-                        .map(|p| p.is_sprinting)
-                        .unwrap_or(false);
-
-                    if is_sprinting && state.was_on_ground {
-                        let block_below = world.get(
-                            my_x.floor() as i32,
-                            (my_y.floor() as i32 - 1).max(0) as u8,
-                            my_z.floor() as i32,
-                        ).await;
-
-                        if !block_below.is_air() {
-                            let Some(yaw) = mv.head_yaw else {
-                                continue;
-                            };
-                            let yaw_rad = (yaw * std::f32::consts::PI / 180.0) as f64;
-                            let behind_x = my_x + yaw_rad.sin() * 0.2;
-                            let behind_z = my_z - yaw_rad.cos() * 0.2;
-
-                            channels.particle_tx.send((
-                                state.entity_id,
-                                37,
-                                behind_x as f32,
-                                my_y as f32,
-                                behind_z as f32,
-                                0.0, 0.0, 0.0,
-                                block_below.id as f32,
-                                3,
-                                [block_below.id as i32 | ((block_below.metadata as i32) << 12), 0]
-                            )).ok();
-                        }
-                    }*/
-                match mv.kind {
-                    MoveKind::Relative { dx, dy, dz, on_ground } => {
-                        send_packet(framed, EntityRelativeMove {
-                            entity_id: mv.entity_id, dx, dy, dz, on_ground,
-                        }).await; // 0x15
-                    }
-                    MoveKind::Look { yaw, pitch, on_ground } => {
-                        send_packet(framed, EntityLook {
-                            entity_id: mv.entity_id,
-                            yaw,
-                            pitch,
-                            on_ground,
-                        }).await; // 0x16
-                    }
-                    MoveKind::LookAndRelative { dx, dy, dz, yaw, pitch, on_ground } => {
-                        send_packet(framed, EntityLookAndMove {
-                            entity_id: mv.entity_id, dx, dy, dz,
-                            yaw,
-                            pitch,
-                            on_ground,
-                        }).await; // 0x17
-                    }
-                    MoveKind::Teleport { x, y, z, yaw, pitch, on_ground } => {
-                        send_packet(framed, EntityTeleport {
-                            entity_id: mv.entity_id, x, y, z,
-                            yaw,
-                            pitch,
-                            on_ground,
-                        }).await; // 0x18
-                    }
-                }
-
-                if let Some(yaw) = mv.head_yaw {
-                    send_packet(framed, EntityHeadLook {
-                        entity_id: mv.entity_id,
-                        head_yaw: yaw,
-                    }).await; // 0x19
-                }
-            }
-
-            Ok((target_uuid, x, y, z)) = teleport_rq_rx.recv() => {
-                if target_uuid != state.uuid {
-                    continue;
-                }
-
-                state.await_teleport(x, y, z);
-                send_packet(framed, PlayerPositionAndLook {
-                    x, y, z,
-                    yaw: 0.0, pitch: 0.0,
-                    on_ground: false,
-                }).await;
-
-                player_registry.update_position(&target_uuid, x, y, z, 0.0, 0.0, false).await;
-                channels.pos_tx.send(MovementBroadcast {
-                    uuid: target_uuid,
-                    entity_id: state.entity_id,
-                    kind: MoveKind::Teleport { x, y, z, yaw: 0.0, pitch: 0.0, on_ground: false },
-                    head_yaw: Some(0.0),
-                    x,
-                    z
-                }).ok();
-
-                let (new_cx, new_cz) = spawn::spawn_chunk(x, z);
-                if new_cx != state.chunk_x || new_cz != state.chunk_z {
-                    state.chunk_x = new_cx;
-                    state.chunk_z = new_cz;
-                    update_chunks(framed, client_protocol, &world, &tile_entities, &server_loaded_chunks, new_cx, new_cz, config.server.view_distance, &mut state.loaded_chunks).await;
-                }
-
-                state.was_on_ground = false;
-            }
-            Ok((target_uuid, reason)) = kick_rq_rx.recv() => {
-                if target_uuid != state.uuid {
-                    continue;
-                }
-                kick(framed, &format!("§c{}", reason)).await;
-                break;
-            }
-
-            Ok((uuid, amount)) = xp_pickup_rx.recv() => {
-                if uuid != state.uuid {
-                    continue;
-                }
-                state.xp_total += amount;
-                let (level, progress) = experience::xp_to_level(state.xp_total);
-                state.xp_level = level;
-                state.xp_progress = progress;
-                player_registry.update_experience(&state.uuid, state.xp_total, state.xp_level).await;
-
-                send_packet(framed, SetExperience {
-                    experience_bar: progress,
-                    level,
-                    total_experience: state.xp_total
-                }).await;
-
-                let (sx, sy, sz) = state.last_position;
-                channels.sound_tx.send(("random.orb", sx, sy, sz, 0.5, 63)).ok();
-            }
-            Ok((eid, x, y, z, amount)) = xp_orb_spawn_rx.recv() => {
-                let (my_x, _, my_z) = state.last_position;
-                if !entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
-                    continue;
-                }
-                send_packet(framed, SpawnExperienceOrb {
-                    entity_id: eid,
-                    x, y, z,
-                    count: amount as i16
-                }).await;
-            }
-            Ok((eid, x, y, z)) = xp_orb_move_rx.recv() => {
-                let (my_x, _, my_z) = state.last_position;
-                if !entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
-                    continue;
-                }
-                send_packet(framed, EntityTeleport {
-                    entity_id: eid,
-                    x, y, z,
-                    yaw: 0.0, pitch: 0.0,
-                    on_ground: false
-                }).await;
-            }
-
-            Ok((eid, anim)) = anim_rx.recv() => {
-                let self_driven = matches!(anim, EntityAnimationType::SwingArm | EntityAnimationType::Eat);
-                if self_driven && eid == state.entity_id {
-                    continue;
-                }
-                send_packet(framed, EntityAnimation {
-                    entity_id: eid,
-                    animation: anim
-                }).await;
-            }
-            Ok(update) = meta_rx.recv() => {
-                if update.entity_id == state.entity_id {
-                    continue;
-                }
-                send_packet(framed, update).await;
-            }
-            Ok((x, y, z, block_id, metadata)) = block_rx.recv() => {
-                if !state.has_chunk_at(x, z) {
-                    continue;
-                }
-                send_packet(framed, BlockChange {
-                    x, y, z,
-                    block_id,
-                    block_metadata: metadata
-                }).await;
-            }
-            Ok((eid, x, y, z, stage)) = break_rx.recv() => {
-                if eid == state.entity_id || !state.has_chunk_at(x, z) {
-                    continue;
-                }
-                send_packet(framed, BlockBreakAnimation {
-                    entity_id: eid,
-                    x, y, z,
-                    destroy_stage: stage
-                }).await;
-            }
-            Ok((player, join_event)) = join_rx.recv() => {
-                if player.uuid == state.uuid {
-                    continue;
-                }
-                if !join_event {
-                    send_packet(framed, DestroyEntities {
-                        entity_ids: vec![player.entity_id]
-                    }).await;
-                    send_packet(framed, PlayerListItemRemove {
-                        uuid: player.uuid
-                    }).await;
-                } else {
-                    if client_protocol == 47 {
-                        send_packet(framed, PlayerListItemAdd {
-                            uuid: player.uuid,
-                            username: player.username.to_string(),
-                            properties: player.properties.to_vec(),
-                            gamemode: player.gamemode as i32,
-                            ping: player.latency_ms
-                        }).await;
-                    } else {
-                        send_packet(framed, PlayerListItem17 {
-                            username: player.username.to_string(),
-                            online: true,
-                            ping: player.latency_ms as i16
-                        }).await;
-                    }
-                    if let Some(me) = player_registry.get(&state.uuid).await
-                        && dist_xz(player.x, player.z, me.x, me.z) > config.tracking.player
-                    {
-                        continue;
-                    }
-                    send_spawn_player(framed, &player).await;
-                }
-            }
-            Ok((x, y, z, lines)) = sign_update_rx.recv() => {
-                if !(state.has_chunk_at(x, z)) {
-                    continue;
-                }
-                send_packet(framed, UpdateSign { x, y, z, lines }).await;
-            }
-            Ok(uuid) = arrow_stuck_rx.recv() => {
-                if uuid != state.uuid {
-                    continue;
-                }
-                state.arrows_stuck = state.arrows_stuck.saturating_add(1).min(ARROW_STUCK_MAX);
-                state.watcher.set(ARROW_COUNT_INDEX, MetadataValue::Byte(state.arrows_stuck));
-            }
-            Ok((uuid, ix, iy, iz)) = impulse_rx.recv() => {
-                if uuid != state.uuid {
-                    continue;
-                }
-                send_packet(framed, EntityVelocity {
-                    entity_id: state.entity_id,
-                    vx: ix,
-                    vy: iy,
-                    vz: iz,
-                }).await;
-            }
-            Ok((uuid, ticks)) = ignite_rx.recv() => {
-                if uuid != state.uuid {
-                    continue;
-                }
-                if ticks as i16 > state.fire_ticks {
-                    state.fire_ticks = ticks as i16;
-                }
-            }
-            Ok((uuid, health, food, food_saturation, attacker_eid)) = dmg_rx.recv() => {
-                if uuid != state.uuid {
-                    continue;
-                }
-                state.health = health;
-                state.food = food;
-                state.food_saturation = food_saturation;
-                state.is_dead = health <= 0.0;
-                if state.is_dead {
-                    state.clear_experience(framed, &player_registry).await;
-                }
-
-                send_packet(framed, UpdateHealth {
-                    health,
-                    food,
-                    food_saturation,
-                }).await;
-
-                let status = if state.is_dead {
-                    EntityStatusType::DeadAnimation
-                } else {
-                    EntityStatusType::HurtAnimation
-                };
-                send_packet(framed, EntityStatus {
-                    entity_id: state.entity_id,
-                    status,
-                }).await;
-
-                if health > 0.0
-                    && let Some(me) = player_registry.get(&uuid).await
-                    && let Some(attacker) = player_registry.get_by_entity_id(attacker_eid).await
-                {
-                    let magnitude = dist_xz(me.x, me.z, attacker.x, attacker.z).max(0.0001);
-                    let mut vx = ((me.x - attacker.x) / magnitude) * 0.4;
-                    let mut vz = ((me.z - attacker.z) / magnitude) * 0.4;
-                    let vy = 0.4;
-
-                    if attacker.is_sprinting {
-                        let yaw_rad = (attacker.yaw * std::f32::consts::PI / 180.0) as f64;
-                        vx += -yaw_rad.sin() * 0.4;
-                        vz +=  yaw_rad.cos() * 0.4;
-                    }
-
-                    send_packet(framed, EntityVelocity {
-                        entity_id: state.entity_id,
-                        vx,
-                        vy,
-                        vz,
-                    }).await;
-
-                    state.velocity = (vx, vy, vz);
-                    state.last_position_tick = Instant::now();
-                    player_registry.update_velocity(&uuid, state.velocity).await;
-                }
-            }
-            Ok((effect_id, x, y, z, data)) = world_effect_rx.recv() => {
-                if !state.has_chunk_at_pos(x as f64, z as f64) {
-                    continue;
-                }
-                send_packet(framed, WorldEffect {
-                    effect_id,
-                    x, y, z,
-                    data,
-                    ignore_distance: false
-                }).await;
-            }
-            Ok((eid, x, y, z)) = item_rest_rx.recv() => {
-                let (my_x, _, my_z) = state.last_position;
-                if entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
-                    send_packet(framed, EntityTeleport {
-                        entity_id: eid,
-                        x, y, z,
-                        yaw: 0.0, pitch: 0.0,
-                        on_ground: true,
-                    }).await;
-                }
-            }
-            Ok((eid, x, y, z, item_id, count, metadata, vx, vy, vz)) = item_rx.recv() => {
-                let (my_x, _, my_z) = state.last_position;
-                if !entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
-                    continue;
-                }
-                send_packet(framed, SpawnObject {
-                    entity_id: eid,
-                    object_type: 2, // itemstack
-                    x, y, z,
-                    yaw: 0,
-                    pitch: 0,
-                    data: 1, // non zero to send velocity
-                    vx, vy, vz,
-                }).await;
-                send_packet(framed, ItemEntityMetadata {
-                    entity_id: eid,
-                    index: ItemEntityMetadata::ITEM_INDEX,
-                    item_id,
-                    item_count: count,
-                    item_damage: metadata
-                }).await;
-            }
-            Ok(message) = chat_rx.recv() => {
-                send_packet(framed, ChatMessageOut::from_json(&message)).await;
-            }
-            Ok((uuid, ping)) = ping_rx.recv() => {
-                send_packet(framed, UpdateLatency {
-                    uuid,
-                    ping
-                }).await;
-            }
-            Ok((uuid, gamemode)) = gm_rx.recv() => {
-                if uuid != state.uuid {
-                    continue;
-                }
-                state.gamemode = gamemode;
-                let gm_u8 = u8::from(gamemode);
-                send_packet(framed, ChangeGameState::set_gamemode(gm_u8)).await;
-
-                let (flags, fly_speed, walk_speed) = match gm_u8 {
-                    1 => (0x01 | 0x02 | 0x04 | 0x08, 0.05, 0.1),
-                    3 => (0x01 | 0x02 | 0x04, 0.05, 0.1),
-                    _ => (0x00, 0.05, 0.1),
-                };
-                send_packet(framed, PlayerAbilities {
-                    flags,
-                    fly_speed,
-                    walk_speed
-                }).await;
-            }
-            result = framed.next() => {
+            biased;
+            result = framed.next(), if input_budget > 0 => {
                 let Some(result) = result else {
                     break
                 };
@@ -1192,6 +425,854 @@ pub async fn play(
                         break;
                     }
                 }
+            }
+            _ = keep_alive_interval.tick() => {
+                input_budget = INPUT_BURST;
+                if keep_alive_action(state.last_sent_keep_alive) == KeepAliveAction::Timeout {
+                    if let Some((unanswered, sent_at)) = state.last_sent_keep_alive {
+                        tracing::info!("{} timed out after {:.0}s without answering keepalive {unanswered}", state.name, sent_at.elapsed().as_secs_f32());
+                    }
+                    kick(framed, "Timed out").await;
+                    break;
+                }
+                state.keep_alive_count += 1;
+                state.last_sent_keep_alive = Some((state.keep_alive_count, std::time::Instant::now()));
+                send_packet(framed, KeepAlive { id: state.keep_alive_count }).await;
+            }
+            Ok(is_restarting) = shutdown_rx.recv() => {
+                if is_restarting {
+                    kick(framed, "Server restarting.").await;
+                } else {
+                    kick(framed, "Server closed.").await;
+                }
+                break;
+            }
+            Ok(()) = tick_rx.recv() => {
+                input_budget = INPUT_BURST;
+                state.tick_count += 1;
+
+                if state.is_dead {
+                    continue;
+                }
+                ticking::handle_tick(framed,
+                    state,
+                    &player_registry,
+                    &item_registry,
+                    &config,
+                    &item_spawn_times,
+                    &item_positions,
+                    &entity_tracker,
+                    &world,
+                    &projectiles,
+                    &channels,
+                ).await;
+            }
+            Ok((eid, x, y, z)) = bed_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if eid == state.entity_id || !state.has_chunk_at(x, z) {
+                    continue;
+                }
+                send_packet(framed, UseBed {
+                    entity_id: eid,
+                    x, y, z
+                }).await;
+            }
+            Ok(()) = wake_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.is_sleeping {
+                    continue;
+                }
+                state.is_sleeping = false;
+                send_packet(framed, EntityAnimation {
+                    entity_id: state.entity_id,
+                    animation: EntityAnimationType::LeaveBed,
+                }).await;
+            }
+            Ok((predicted_by, id, x, y, z, ox, oy, oz, data, count, extra)) = particle_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if (predicted_by != 0 && state.entity_id == predicted_by) || !state.has_chunk_at_pos(x as f64, z as f64) {
+                    continue;
+                }
+                send_packet(framed, WorldParticles {
+                    particle_id: id,
+                    long_distance: false,
+                    x, y, z,
+                    offset_x: ox,
+                    offset_y: oy,
+                    offset_z: oz,
+                    particle_data: data,
+                    count,
+                    extra
+                }).await;
+            }
+            Ok((from, to, message)) = private_msg_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if state.name != to {
+                    continue;
+                }
+
+                state.last_message_from = Some(from.clone());
+
+                let json = ChatAppender::new()
+                    .push(ChatBuilder::new(format!("{} -> You: ", from))
+                        .color(ChatColor::Gray).italic())
+                    .push(ChatBuilder::new(&message).color(ChatColor::Gray).italic())
+                    .build();
+                send_packet(framed, ChatMessageOut::from_json(&json)).await;
+            }
+            Ok((x, y, z, viewers)) = chest_anim_rx.recv() => { // TODO: add block_id
+                input_budget = INPUT_BURST;
+                if state.loaded_chunks.contains(&((x >> 4), (z >> 4))) {
+                    send_packet(framed, BlockAction {
+                        x, y, z,
+                        action_id: 1,
+                        action_param: viewers,
+                        block_type: 54, // TODO: do I need trapped chest id??
+                    }).await;
+                }
+            }
+            Ok((target_uuid, effect_id, amplifier, duration)) = splash_effect_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if target_uuid != state.uuid {
+                    continue;
+                }
+
+                let Some(kind) = EffectKind::from_id(effect_id) else {
+                    continue;
+                };
+
+                let pe = PotionEffect { kind, amplifier, duration_ticks: duration };
+                apply_potion_effect(framed, state, &player_registry, pe).await;
+            }
+            Ok((eid, owner_eid, kind, x, y, z, vx, vy, vz)) = projectile_spawn_rx.recv() => {
+                input_budget = INPUT_BURST;
+                let object_type = kind.entity_id();
+
+                let (yaw, pitch) = projectile::rotation(vx, vy, vz);
+
+                send_packet(framed, SpawnObject {
+                    entity_id: eid,
+                    object_type,
+                    x, y, z,
+                    yaw: yaw.to_byte(), pitch: pitch.to_byte(),
+                    data: kind.spawn_data(owner_eid, eid),
+                    vx, vy, vz,
+                }).await;
+
+                if kind.sends_velocity_update() && (vx != 0.0 || vy != 0.0 || vz != 0.0) {
+                    send_packet(framed, EntityVelocity {
+                        entity_id: eid,
+                        vx, vy, vz
+                    }).await;
+                }
+
+                if let Some((index, flags)) = kind.spawn_metadata() {
+                    send_packet(framed, EntityMetadata {
+                        entity_id: eid,
+                        entries: vec![(index, MetadataValue::Byte(flags))]
+                    }).await;
+                }
+
+                if let ProjectileKind::Firework { .. } = kind {
+                    send_packet(framed, ItemEntityMetadata {
+                        entity_id: eid,
+                        index: ItemEntityMetadata::FIREWORK_INDEX,
+                        item_id: items::FIREWORKS,
+                        item_count: 1,
+                        item_damage: 0,
+                    }).await;
+                }
+            }
+            Ok((eid, x, y, z, yaw, pitch)) = projectile_move_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at_pos(x, z) {
+                    continue;
+                }
+                send_packet(framed, EntityTeleport {
+                    entity_id: eid,
+                    x, y, z,
+                    yaw, pitch,
+                    on_ground: false
+                }).await;
+            }
+            Ok(weather) = weather_rx.recv() => {
+                input_budget = INPUT_BURST;
+                state.current_weather = weather.clone();
+                send_weather(framed, weather).await;
+            }
+            Ok(entity_ids) = despawn_rx.recv() => {
+                input_budget = INPUT_BURST;
+                send_packet(framed, DestroyEntities {
+                    entity_ids
+                }).await;
+            }
+            Ok((eid, status)) = status_rx.recv() => {
+                input_budget = INPUT_BURST;
+                send_packet(framed, EntityStatus {
+                    entity_id: eid,
+                    status,
+                }).await;
+            }
+            Ok(difficulty) = difficulty_rx.recv() => {
+                input_budget = INPUT_BURST;
+                send_packet(framed, ServerDifficulty { difficulty }).await;
+            }
+            Ok((sound, x, y, z, volume, pitch)) = sound_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at_pos(x, z) {
+                    continue;
+                }
+                // TODO: filter sounds that are sent client side & skip sound maker
+                send_packet(framed, NamedSoundEffect {
+                    sound: sound.to_string(), x, y, z, volume, pitch
+                }).await;
+            }
+            Ok((collector_eid, _collector_uuid, item_eid)) = pickup_rx.recv() => {
+                input_budget = INPUT_BURST;
+                send_packet(framed, CollectItem {
+                    collected_entity_id: item_eid,
+                    collector_entity_id: collector_eid,
+                }).await;
+                send_packet(framed, DestroyEntities {
+                    entity_ids: vec![item_eid]
+                }).await;
+            }
+            Ok((world_age, time_of_day)) = time_rx.recv() => {
+                input_budget = INPUT_BURST;
+                world.time.store(time_of_day, Relaxed);
+                send_packet(framed, TimeUpdate {
+                    world_age,
+                    time_of_day
+                }).await;
+            }
+            Ok((eid, slot, item_id, count, metadata)) = equip_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if eid == state.entity_id {
+                    continue;
+                }
+                send_packet(framed, EntityEquipment {
+                    entity_id: eid,
+                    slot,
+                    item_id,
+                    count,
+                    metadata
+                }).await;
+            }
+            Ok((eid, vx, vy, vz)) = velocity_broadcast_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if eid == state.entity_id {
+                    continue;
+                }
+                send_packet(framed, EntityVelocity {
+                    entity_id: eid,
+                    vx, vy, vz
+                }).await;
+            }
+            Ok(pos) = furnace_update_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if let Some(WindowType::Furnace { window_id, pos: open_pos }) = &state.open_window
+                    && *open_pos == pos
+                {
+                    let window_id = *window_id;
+                    if let Some(TileEntity::Furnace { input, fuel, output, burn_ticks, burn_ticks_total, cook_ticks, .. }) =
+                        tile_entities.read().await.get(&pos)
+                    {
+                        send_packet(framed, WindowProperty { window_id, property: 0, value: *burn_ticks }).await;
+                        send_packet(framed, WindowProperty { window_id, property: 1, value: (*burn_ticks_total).max(1) }).await;
+                        send_packet(framed, WindowProperty { window_id, property: 2, value: *cook_ticks }).await;
+                        send_packet(framed, WindowProperty { window_id, property: 3, value: 200 }).await;
+
+                        let slots = vec![slot_tuple(input), slot_tuple(fuel), slot_tuple(output)];
+                        let mut all_slots = slots;
+                        for item in state.inventory.slots.iter().take(36).skip(9) {
+                            all_slots.push(slot_tuple(item));
+                        }
+                        for item in state.inventory.slots.iter().take(9) {
+                            all_slots.push(slot_tuple(item));
+                        }
+                        send_packet(framed, WindowItems { window_id, slots: all_slots }).await;
+                    }
+                }
+            }
+
+            Ok((eid, status)) = entity_status_rx.recv() => {
+                input_budget = INPUT_BURST;
+                let status = match status {
+                    3 => EntityStatusType::DeadAnimation,
+                    6 => EntityStatusType::TameFailed,
+                    7 => EntityStatusType::TameSuccess,
+                    17 => EntityStatusType::FireworkExplode,
+                    _ => EntityStatusType::HurtAnimation,
+                };
+                send_packet(framed, EntityStatus { entity_id: eid, status }).await;
+            }
+            Ok((eid, mob_type, x, y, z, yaw, pitch, head_yaw, health)) = mob_spawn_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at_pos(x, z) {
+                    continue;
+                }
+                send_packet(framed, SpawnMob {
+                    entity_id: eid,
+                    mob_type,
+                    x, y, z,
+                    yaw, pitch, head_yaw,
+                    vx: 0.0, vy: 0.0, vz: 0.0,
+                    metadata_entries: vec![(6, MetadataValue::Float(health))],
+                }).await;
+            }
+            Ok((eid, x, y, z, yaw, pitch, head_yaw, on_ground)) = mob_move_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at_pos(x, z) {
+                    continue;
+                }
+                send_packet(framed, EntityTeleport {
+                    entity_id: eid,
+                    x, y, z,
+                    yaw, pitch,
+                    on_ground,
+                }).await;
+                send_packet(framed, EntityHeadLook {
+                    entity_id: eid,
+                    head_yaw,
+                }).await;
+            }
+            Ok((target, damage, attacker_eid)) = mob_attack_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if target != state.uuid {
+                    continue;
+                }
+                let health = (state.health - damage).max(0.0);
+                state.health = health;
+                if let Some(player) = ctx.player_registry.get(&state.uuid).await {
+                    ctx.player_registry.update_health(&state.uuid, health, player.food, player.food_saturation).await;
+                    send_packet(framed, UpdateHealth {
+                        health,
+                        food: player.food,
+                        food_saturation: player.food_saturation,
+                    }).await;
+                }
+                send_packet(framed, EntityStatus {
+                    entity_id: attacker_eid,
+                    status: EntityStatusType::HurtAnimation,
+                }).await;
+            }
+
+            Ok((eid, object_type, data, x, y, z, vx, vy, vz)) = falling_spawn_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at_pos(x, z) {
+                    continue;
+                }
+                send_packet(framed, SpawnObject {
+                    entity_id: eid,
+                    object_type,
+                    x, y, z,
+                    yaw: 0, pitch: 0,
+                    data,
+                    vx, vy, vz,
+                }).await;
+
+                if data <= 0 && (vx != 0.0 || vy != 0.0 || vz != 0.0) {
+                    send_packet(framed, EntityVelocity {
+                        entity_id: eid,
+                        vx, vy, vz,
+                    }).await;
+                }
+            }
+            Ok((eid, x, y, z)) = falling_move_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at_pos(x, z) {
+                    continue;
+                }
+                send_packet(framed, EntityTeleport {
+                    entity_id: eid,
+                    x, y, z,
+                    yaw: 0.0, pitch: 0.0,
+                    on_ground: false
+                }).await;
+            }
+
+            Ok(blast) = explosion_rx.recv() => {
+                input_budget = INPUT_BURST;
+                let (px, py, pz) = state.last_position;
+                let (dx, dy, dz) = (px - blast.x, py - blast.y, pz - blast.z);
+                if dx * dx + dy * dy + dz * dz <= 64.0 {
+                    let records = Explosion::records_from(
+                        blast.x,
+                        blast.y,
+                        blast.z,
+                        blast.destroyed.iter().copied()
+                    );
+                    let motion = blast.motion.get(&state.uuid).copied().unwrap_or((0.0, 0.0, 0.0));
+                    send_packet(framed, Explosion {
+                        x: blast.x,
+                        y: blast.y,
+                        z: blast.z,
+                        power: blast.power,
+                        records,
+                        motion
+                    }).await;
+                }
+            }
+
+            Ok(mv) = pos_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if mv.entity_id == state.entity_id {
+                    continue;
+                }
+                let (my_x, _, my_z) = state.last_position;
+                if !entity_tracker::within_tracking_range(mv.x, mv.z, my_x, my_z, config.tracking.player) {
+                    continue;
+                }
+
+                // particles
+                /*let was_on_ground = player_registry.get(&state.uuid).await
+                    .map(|p| p.on_ground)
+                    .unwrap_or(true);
+
+                    if state.was_on_ground && !was_on_ground {
+                        let land_block = world.get(
+                            my_x.floor() as i32,
+                            (my_y.floor() as i32 - 1).max(0) as u8,
+                            my_z.floor() as i32,
+                        ).await;
+
+                        if !land_block.is_air() {
+                            channels.particle_tx.send((
+                                state.entity_id,
+                                37,
+                                my_x as f32,
+                                my_y as f32,
+                                my_z as f32,
+                                0.3, 0.0, 0.3,
+                                land_block.id as f32,
+                                6,
+                                [land_block.id as i32 | ((land_block.metadata as i32) << 12), 0]
+                            )).ok();
+                        }
+                    }
+
+                    let is_sprinting = player_registry.get(&state.uuid).await
+                        .map(|p| p.is_sprinting)
+                        .unwrap_or(false);
+
+                    if is_sprinting && state.was_on_ground {
+                        let block_below = world.get(
+                            my_x.floor() as i32,
+                            (my_y.floor() as i32 - 1).max(0) as u8,
+                            my_z.floor() as i32,
+                        ).await;
+
+                        if !block_below.is_air() {
+                            let Some(yaw) = mv.head_yaw else {
+                                continue;
+                            };
+                            let yaw_rad = (yaw * std::f32::consts::PI / 180.0) as f64;
+                            let behind_x = my_x + yaw_rad.sin() * 0.2;
+                            let behind_z = my_z - yaw_rad.cos() * 0.2;
+
+                            channels.particle_tx.send((
+                                state.entity_id,
+                                37,
+                                behind_x as f32,
+                                my_y as f32,
+                                behind_z as f32,
+                                0.0, 0.0, 0.0,
+                                block_below.id as f32,
+                                3,
+                                [block_below.id as i32 | ((block_below.metadata as i32) << 12), 0]
+                            )).ok();
+                        }
+                    }*/
+                match mv.kind {
+                    MoveKind::Relative { dx, dy, dz, on_ground } => {
+                        send_packet(framed, EntityRelativeMove {
+                            entity_id: mv.entity_id, dx, dy, dz, on_ground,
+                        }).await; // 0x15
+                    }
+                    MoveKind::Look { yaw, pitch, on_ground } => {
+                        send_packet(framed, EntityLook {
+                            entity_id: mv.entity_id,
+                            yaw,
+                            pitch,
+                            on_ground,
+                        }).await; // 0x16
+                    }
+                    MoveKind::LookAndRelative { dx, dy, dz, yaw, pitch, on_ground } => {
+                        send_packet(framed, EntityLookAndMove {
+                            entity_id: mv.entity_id, dx, dy, dz,
+                            yaw,
+                            pitch,
+                            on_ground,
+                        }).await; // 0x17
+                    }
+                    MoveKind::Teleport { x, y, z, yaw, pitch, on_ground } => {
+                        send_packet(framed, EntityTeleport {
+                            entity_id: mv.entity_id, x, y, z,
+                            yaw,
+                            pitch,
+                            on_ground,
+                        }).await; // 0x18
+                    }
+                }
+
+                if let Some(yaw) = mv.head_yaw {
+                    send_packet(framed, EntityHeadLook {
+                        entity_id: mv.entity_id,
+                        head_yaw: yaw,
+                    }).await; // 0x19
+                }
+            }
+
+            Ok((target_uuid, x, y, z)) = teleport_rq_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if target_uuid != state.uuid {
+                    continue;
+                }
+
+                state.await_teleport(x, y, z);
+                send_packet(framed, PlayerPositionAndLook {
+                    x, y, z,
+                    yaw: 0.0, pitch: 0.0,
+                    on_ground: false,
+                }).await;
+
+                player_registry.update_position(&target_uuid, x, y, z, 0.0, 0.0, false).await;
+                channels.pos_tx.send(MovementBroadcast {
+                    uuid: target_uuid,
+                    entity_id: state.entity_id,
+                    kind: MoveKind::Teleport { x, y, z, yaw: 0.0, pitch: 0.0, on_ground: false },
+                    head_yaw: Some(0.0),
+                    x,
+                    z
+                }).ok();
+
+                let (new_cx, new_cz) = spawn::spawn_chunk(x, z);
+                if new_cx != state.chunk_x || new_cz != state.chunk_z {
+                    state.chunk_x = new_cx;
+                    state.chunk_z = new_cz;
+                    update_chunks(framed, client_protocol, &world, &tile_entities, &server_loaded_chunks, new_cx, new_cz, config.server.view_distance, &mut state.loaded_chunks).await;
+                }
+
+                state.was_on_ground = false;
+            }
+            Ok((target_uuid, reason)) = kick_rq_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if target_uuid != state.uuid {
+                    continue;
+                }
+                kick(framed, &format!("§c{}", reason)).await;
+                break;
+            }
+
+            Ok((uuid, amount)) = xp_pickup_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if uuid != state.uuid {
+                    continue;
+                }
+                state.xp_total += amount;
+                let (level, progress) = experience::xp_to_level(state.xp_total);
+                state.xp_level = level;
+                state.xp_progress = progress;
+                player_registry.update_experience(&state.uuid, state.xp_total, state.xp_level).await;
+
+                send_packet(framed, SetExperience {
+                    experience_bar: progress,
+                    level,
+                    total_experience: state.xp_total
+                }).await;
+
+                let (sx, sy, sz) = state.last_position;
+                channels.sound_tx.send(("random.orb", sx, sy, sz, 0.5, 63)).ok();
+            }
+            Ok((eid, x, y, z, amount)) = xp_orb_spawn_rx.recv() => {
+                input_budget = INPUT_BURST;
+                let (my_x, _, my_z) = state.last_position;
+                if !entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
+                    continue;
+                }
+                send_packet(framed, SpawnExperienceOrb {
+                    entity_id: eid,
+                    x, y, z,
+                    count: amount as i16
+                }).await;
+            }
+            Ok((eid, x, y, z)) = xp_orb_move_rx.recv() => {
+                input_budget = INPUT_BURST;
+                let (my_x, _, my_z) = state.last_position;
+                if !entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
+                    continue;
+                }
+                send_packet(framed, EntityTeleport {
+                    entity_id: eid,
+                    x, y, z,
+                    yaw: 0.0, pitch: 0.0,
+                    on_ground: false
+                }).await;
+            }
+
+            Ok((eid, anim)) = anim_rx.recv() => {
+                input_budget = INPUT_BURST;
+                let self_driven = matches!(anim, EntityAnimationType::SwingArm | EntityAnimationType::Eat);
+                if self_driven && eid == state.entity_id {
+                    continue;
+                }
+                send_packet(framed, EntityAnimation {
+                    entity_id: eid,
+                    animation: anim
+                }).await;
+            }
+            Ok(update) = meta_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if update.entity_id == state.entity_id {
+                    continue;
+                }
+                send_packet(framed, update).await;
+            }
+            Ok((x, y, z, block_id, metadata)) = block_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at(x, z) {
+                    continue;
+                }
+                send_packet(framed, BlockChange {
+                    x, y, z,
+                    block_id,
+                    block_metadata: metadata
+                }).await;
+            }
+            Ok((eid, x, y, z, stage)) = break_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if eid == state.entity_id || !state.has_chunk_at(x, z) {
+                    continue;
+                }
+                send_packet(framed, BlockBreakAnimation {
+                    entity_id: eid,
+                    x, y, z,
+                    destroy_stage: stage
+                }).await;
+            }
+            Ok((player, join_event)) = join_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if player.uuid == state.uuid {
+                    continue;
+                }
+                if !join_event {
+                    send_packet(framed, DestroyEntities {
+                        entity_ids: vec![player.entity_id]
+                    }).await;
+                    send_packet(framed, PlayerListItemRemove {
+                        uuid: player.uuid
+                    }).await;
+                } else {
+                    if client_protocol == 47 {
+                        send_packet(framed, PlayerListItemAdd {
+                            uuid: player.uuid,
+                            username: player.username.to_string(),
+                            properties: player.properties.to_vec(),
+                            gamemode: player.gamemode as i32,
+                            ping: player.latency_ms
+                        }).await;
+                    } else {
+                        send_packet(framed, PlayerListItem17 {
+                            username: player.username.to_string(),
+                            online: true,
+                            ping: player.latency_ms as i16
+                        }).await;
+                    }
+                    if let Some(me) = player_registry.get(&state.uuid).await
+                        && dist_xz(player.x, player.z, me.x, me.z) > config.tracking.player
+                    {
+                        continue;
+                    }
+                    send_spawn_player(framed, &player).await;
+                }
+            }
+            Ok((x, y, z, lines)) = sign_update_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !(state.has_chunk_at(x, z)) {
+                    continue;
+                }
+                send_packet(framed, UpdateSign { x, y, z, lines }).await;
+            }
+            Ok(uuid) = arrow_stuck_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if uuid != state.uuid {
+                    continue;
+                }
+                state.arrows_stuck = state.arrows_stuck.saturating_add(1).min(ARROW_STUCK_MAX);
+                state.watcher.set(ARROW_COUNT_INDEX, MetadataValue::Byte(state.arrows_stuck));
+            }
+            Ok((uuid, ix, iy, iz)) = impulse_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if uuid != state.uuid {
+                    continue;
+                }
+                send_packet(framed, EntityVelocity {
+                    entity_id: state.entity_id,
+                    vx: ix,
+                    vy: iy,
+                    vz: iz,
+                }).await;
+            }
+            Ok((x, y, z, action, tile)) = block_entity_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at_pos(x as f64, z as f64) {
+                    continue;
+                }
+                if let Some(tag) = coral_world::anvil::tile_entity_to_nbt(x, y, z, &tile) {
+                    send_packet(framed,
+                        UpdateBlockEntity {
+                            x, y, z,
+                            action, tag
+                        }
+                    ).await;
+                }
+            }
+            Ok((uuid, ticks)) = ignite_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if uuid != state.uuid {
+                    continue;
+                }
+                if ticks as i16 > state.fire_ticks {
+                    state.fire_ticks = ticks as i16;
+                }
+            }
+            Ok((uuid, health, food, food_saturation, attacker_eid)) = dmg_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if uuid != state.uuid {
+                    continue;
+                }
+                state.health = health;
+                state.food = food;
+                state.food_saturation = food_saturation;
+                state.is_dead = health <= 0.0;
+                if state.is_dead {
+                    state.clear_experience(framed, &player_registry).await;
+                }
+
+                send_packet(framed, UpdateHealth {
+                    health,
+                    food,
+                    food_saturation,
+                }).await;
+
+                let status = if state.is_dead {
+                    EntityStatusType::DeadAnimation
+                } else {
+                    EntityStatusType::HurtAnimation
+                };
+                send_packet(framed, EntityStatus {
+                    entity_id: state.entity_id,
+                    status,
+                }).await;
+
+                if health > 0.0
+                    && let Some(me) = player_registry.get(&uuid).await
+                    && let Some(attacker) = player_registry.get_by_entity_id(attacker_eid).await
+                {
+                    let magnitude = dist_xz(me.x, me.z, attacker.x, attacker.z).max(0.0001);
+                    let mut vx = ((me.x - attacker.x) / magnitude) * 0.4;
+                    let mut vz = ((me.z - attacker.z) / magnitude) * 0.4;
+                    let vy = 0.4;
+
+                    if attacker.is_sprinting {
+                        let yaw_rad = (attacker.yaw * std::f32::consts::PI / 180.0) as f64;
+                        vx += -yaw_rad.sin() * 0.4;
+                        vz +=  yaw_rad.cos() * 0.4;
+                    }
+
+                    send_packet(framed, EntityVelocity {
+                        entity_id: state.entity_id,
+                        vx,
+                        vy,
+                        vz,
+                    }).await;
+
+                    state.velocity = (vx, vy, vz);
+                    state.last_position_tick = Instant::now();
+                    player_registry.update_velocity(&uuid, state.velocity).await;
+                }
+            }
+            Ok((effect_id, x, y, z, data)) = world_effect_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if !state.has_chunk_at_pos(x as f64, z as f64) {
+                    continue;
+                }
+                send_packet(framed, WorldEffect {
+                    effect_id,
+                    x, y, z,
+                    data,
+                    ignore_distance: false
+                }).await;
+            }
+            Ok((eid, x, y, z)) = item_rest_rx.recv() => {
+                input_budget = INPUT_BURST;
+                let (my_x, _, my_z) = state.last_position;
+                if entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
+                    send_packet(framed, EntityTeleport {
+                        entity_id: eid,
+                        x, y, z,
+                        yaw: 0.0, pitch: 0.0,
+                        on_ground: true,
+                    }).await;
+                }
+            }
+            Ok((eid, x, y, z, item_id, count, metadata, vx, vy, vz)) = item_rx.recv() => {
+                input_budget = INPUT_BURST;
+                let (my_x, _, my_z) = state.last_position;
+                if !entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
+                    continue;
+                }
+                send_packet(framed, SpawnObject {
+                    entity_id: eid,
+                    object_type: 2, // itemstack
+                    x, y, z,
+                    yaw: 0,
+                    pitch: 0,
+                    data: 1, // non zero to send velocity
+                    vx, vy, vz,
+                }).await;
+                send_packet(framed, ItemEntityMetadata {
+                    entity_id: eid,
+                    index: ItemEntityMetadata::ITEM_INDEX,
+                    item_id,
+                    item_count: count,
+                    item_damage: metadata
+                }).await;
+            }
+            Ok(message) = chat_rx.recv() => {
+                input_budget = INPUT_BURST;
+                send_packet(framed, ChatMessageOut::from_json(&message)).await;
+            }
+            Ok((uuid, ping)) = ping_rx.recv() => {
+                input_budget = INPUT_BURST;
+                send_packet(framed, UpdateLatency {
+                    uuid,
+                    ping
+                }).await;
+            }
+            Ok((uuid, gamemode)) = gm_rx.recv() => {
+                input_budget = INPUT_BURST;
+                if uuid != state.uuid {
+                    continue;
+                }
+                state.gamemode = gamemode;
+                let gm_u8 = u8::from(gamemode);
+                send_packet(framed, ChangeGameState::set_gamemode(gm_u8)).await;
+
+                let (flags, fly_speed, walk_speed) = match gm_u8 {
+                    1 => (0x01 | 0x02 | 0x04 | 0x08, 0.05, 0.1),
+                    3 => (0x01 | 0x02 | 0x04, 0.05, 0.1),
+                    _ => (0x00, 0.05, 0.1),
+                };
+                send_packet(framed, PlayerAbilities {
+                    flags,
+                    fly_speed,
+                    walk_speed
+                }).await;
+            }
+            () = std::future::ready(()), if framed.codec().pending_writes > 0 => {
+                flush_packets(framed).await;
+                last_flush = Instant::now();
             }
         }
     }
@@ -1634,6 +1715,8 @@ async fn drop_item_in_world(
 }
 
 #[allow(clippy::too_many_arguments)]
+const CHUNKS_PER_WRITE: u32 = 8;
+
 pub async fn send_chunks(
     framed: &mut Framed<TcpStream, Codec>,
     client_protocol: i32,
@@ -1692,6 +1775,10 @@ pub async fn send_chunks(
 
             for sign in signs {
                 send_packet(framed, sign).await;
+            }
+
+            if framed.codec().pending_writes >= CHUNKS_PER_WRITE {
+                flush_packets(framed).await;
             }
         }
     }

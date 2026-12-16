@@ -247,7 +247,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ctx.channels.clone(),
     );
 
-    tasks::spawn_chunk_cache_cleanup_task(ctx.world.clone());
+    tasks::spawn_chunk_cache_cleanup_task(
+        ctx.world.clone(),
+        ctx.player_registry.clone(),
+        ctx.tile_entities.clone(),
+        ctx.server_loaded_chunks.clone(),
+        config.server.view_distance,
+    );
 
     tasks::spawn_xp_orb_task(
         ctx.xp_orbs.clone(),

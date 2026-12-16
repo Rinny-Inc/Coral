@@ -11,7 +11,7 @@ use coral_command::{
     list::{self, usage::ResourceMonitor},
 };
 use coral_protocol::packets::play::{
-    entity::{EntityAnimationType, EntityMetadata},
+    entity::{EntityAnimationType, EntityMetadata, TileEntity},
     game::EntityStatusType,
     movement::MovementBroadcast,
 };
@@ -41,6 +41,7 @@ pub type JoinLeave = (Player, bool);
 type AnimationUpdate = (i32, EntityAnimationType);
 type EntityStatusUpdate = (i32, EntityStatusType);
 type ProjectileSpawn = (i32, i32, ProjectileKind, f64, f64, f64, f64, f64, f64);
+pub type BlockEntityUpdate = (i32, i32, i32, u8, TileEntity);
 
 #[derive(Clone)]
 pub struct Channels {
@@ -96,6 +97,7 @@ pub struct Channels {
     pub arrow_stuck_tx: Arc<Sender<Uuid>>,
     pub impulse_tx: Arc<Sender<(Uuid, f64, f64, f64)>>,
     pub ignite_tx: Arc<Sender<(Uuid, u32)>>,
+    pub block_entity_tx: Arc<Sender<BlockEntityUpdate>>,
 }
 impl Channels {
     pub fn new() -> Self {
@@ -152,6 +154,7 @@ impl Channels {
             arrow_stuck_tx: Arc::new(channel::<Uuid>(100).0),
             impulse_tx: Arc::new(channel::<(Uuid, f64, f64, f64)>(100).0),
             ignite_tx: Arc::new(channel::<(Uuid, u32)>(100).0),
+            block_entity_tx: Arc::new(channel::<BlockEntityUpdate>(100).0),
         }
     }
 }

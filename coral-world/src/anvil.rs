@@ -123,6 +123,30 @@ pub struct RawTileEntity {
 
 pub fn tile_entity_to_nbt(x: i32, y: i32, z: i32, tile: &TileEntity) -> Option<NbtTag> {
     match tile {
+        TileEntity::Banner { base, patterns } => {
+            let mut fields = vec![
+                ("id".to_string(), NbtTag::String("Banner".to_string())),
+                ("x".to_string(), NbtTag::Int(x)),
+                ("y".to_string(), NbtTag::Int(y)),
+                ("z".to_string(), NbtTag::Int(z)),
+                ("Base".to_string(), NbtTag::Int(*base)),
+            ];
+            if let Some(patterns) = patterns {
+                fields.push(("Patterns".to_string(), patterns.clone()));
+            }
+            Some(NbtTag::Compound(fields))
+        }
+        TileEntity::Skull {
+            skull_type,
+            rotation,
+        } => Some(NbtTag::Compound(vec![
+            ("id".to_string(), NbtTag::String("Skull".to_string())),
+            ("x".to_string(), NbtTag::Int(x)),
+            ("y".to_string(), NbtTag::Int(y)),
+            ("z".to_string(), NbtTag::Int(z)),
+            ("SkullType".to_string(), NbtTag::Byte(*skull_type as i8)),
+            ("Rot".to_string(), NbtTag::Byte(*rotation as i8)),
+        ])),
         TileEntity::Sign { lines } => Some(NbtTag::Compound(vec![
             ("id".to_string(), NbtTag::String("Sign".to_string())),
             ("x".to_string(), NbtTag::Int(x)),
@@ -257,6 +281,22 @@ pub fn nbt_to_tile_entities(nbt_data: &[u8]) -> Vec<RawTileEntity> {
 
 pub fn parse_tile_entity(raw: &RawTileEntity) -> Option<TileEntity> {
     match raw.id.as_str() {
+        "Banner" => Some(TileEntity::Banner {
+            base: raw
+                .compound
+                .get("Base")
+                .and_then(|t| t.as_i32())
+                .unwrap_or(0),
+            patterns: raw.compound.get("Patterns").cloned(),
+        }),
+        "Skull" => Some(TileEntity::Skull {
+            skull_type: raw
+                .compound
+                .get("SkullType")
+                .and_then(|t| t.as_i8())
+                .unwrap_or(0) as u8,
+            rotation: raw.compound.get("Rot").and_then(|t| t.as_i8()).unwrap_or(0) as u8,
+        }),
         "Sign" => {
             let get_text = |key: &str| -> String {
                 raw.compound

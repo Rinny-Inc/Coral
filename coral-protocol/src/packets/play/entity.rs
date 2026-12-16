@@ -10,7 +10,7 @@ use crate::{
     writer::Writer,
 };
 
-use coral_types::ext::AngleExt;
+use coral_types::{ext::AngleExt, nbt::NbtTag};
 
 #[derive(Debug)]
 pub struct SpawnPlayer {
@@ -523,6 +523,14 @@ pub enum TileEntity {
     Sign {
         lines: [String; 4],
     },
+    Skull {
+        skull_type: u8,
+        rotation: u8,
+    },
+    Banner {
+        base: i32,
+        patterns: Option<NbtTag>,
+    },
     Chest {
         items: Vec<Option<ItemStack>>,
         viewers: u8,
@@ -536,6 +544,33 @@ pub enum TileEntity {
         cook_ticks: i16,
         viewers: u8,
     },
+}
+
+#[derive(Debug)]
+pub struct UpdateBlockEntity {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    /// What kind of block entity this is: 4 = skull; 6 = banner
+    pub action: u8,
+    pub tag: NbtTag,
+}
+impl PacketOut for UpdateBlockEntity {
+    fn encode(&self, writer: &mut Writer) -> std::io::Result<()> {
+        writer.write_varint(0x35);
+        writer.write_block_position(BlockPosition::new(self.x, self.y as u8, self.z));
+        writer.write_byte(self.action);
+        let mut nbt = Vec::new();
+        NbtTag::write_named_root("", &self.tag, &mut nbt);
+        writer.write_bytes(&nbt);
+        Ok(())
+    }
+}
+
+// FIXME do an enum
+pub mod block_entity_action {
+    pub const SKULL: u8 = 4;
+    pub const BANNER: u8 = 6;
 }
 
 #[derive(Debug)]
