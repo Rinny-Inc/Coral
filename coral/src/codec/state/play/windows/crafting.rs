@@ -13,7 +13,10 @@ use tokio_util::codec::Framed;
 
 use crate::codec::{
     Codec, PlayerState, send_packet,
-    state::play::drag::{Drag, DragPhase, drag_paint, plan_drag},
+    state::play::{
+        drag::{Drag, DragPhase, drag_paint, plan_drag},
+        open_slots::OpenSlots,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,8 +167,11 @@ pub async fn handle_crafting_click(
     let Some(layout) = layout_for(state.open_window.as_ref(), click.window_id) else {
         return CraftClick::NotMine;
     };
+    let Some(grid) = state.open_slots.crafting_mut() else {
+        return CraftClick::NotMine;
+    };
     let Some(overflow) = apply_crafting_click(
-        &mut state.crafting_grid,
+        grid,
         &mut state.inventory,
         &mut state.cursor_item,
         layout,
@@ -388,11 +394,14 @@ pub async fn send_crafting_window(
     layout: CraftLayout,
     recipes: &RecipeRegistry,
 ) {
-    let result = recipes.result_for(&state.crafting_grid);
+    let Some(grid) = state.open_slots.crafting() else {
+        return;
+    };
+    let result = recipes.result_for(grid);
     let mut slots = vec![slot_tuple(result.as_ref())];
 
     for cell in 0..layout.grid_cells() {
-        slots.push(slot_tuple(state.crafting_grid.get(cell)));
+        slots.push(slot_tuple(grid.get(cell)));
     }
 
     match layout {
@@ -467,26 +476,10 @@ pub async fn open_crafting_window(
     .await;
 
     state.open_window = Some(WindowType::Crafting { window_id });
-    state.crafting_grid = CraftingGrid::bench();
+    state.open_slots = OpenSlots::Crafting(CraftingGrid::bench());
 
     send_crafting_window(framed, state, CraftLayout::Bench, recipes).await;
     true
-}
-
-/// Empty the grid back into the inventory when a window closes
-pub fn reclaim_grid(state: &mut PlayerState) -> Vec<ItemStack> {
-    let mut overflow = Vec::new();
-
-    for cell in 0..state.crafting_grid.len() {
-        if let Some(stack) = state.crafting_grid.get(cell).cloned()
-            && let Some(left) = state.inventory.insert_itemstack(stack)
-        {
-            overflow.push(left);
-        }
-    }
-
-    state.crafting_grid = CraftingGrid::player();
-    overflow
 }
 
 #[cfg(test)]

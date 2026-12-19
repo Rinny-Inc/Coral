@@ -27,7 +27,7 @@ pub enum EffectKind {
 }
 impl EffectKind {
     pub fn id(&self) -> u8 {
-        self.clone() as u8
+        *self as u8
     }
 
     /// Inverse of [`Self::id`]

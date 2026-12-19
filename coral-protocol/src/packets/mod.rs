@@ -53,7 +53,7 @@ pub struct PacketRegistry {
 // GOD DAMN THIS SHIT IS STILL ALIEN AHAHAH
 macro_rules! register_packets {
     ($($state:expr => $($ty:path),+ ;)+) => {{
-        let mut known: HashSet<PacketKey> = HashSet::with_capacity(28); // TODO: add 1 for every new packets
+        let mut known: HashSet<PacketKey> = HashSet::with_capacity(29); // TODO: add 1 for every new packets
         $($(
             known.insert(PacketKey {
                 state: $state,
@@ -90,6 +90,7 @@ impl PacketRegistry {
                play::inventory::ClickWindow,
                play::inventory::ConfirmTransaction,
                play::inventory::CreativeInventoryAction,
+               play::inventory::EnchantItem,
                play::entity::UpdateSign,
                play::PlayerAbilities,
                play::chat::TabComplete,
@@ -194,7 +195,7 @@ mod frame_tests {
         let registry = PacketRegistry::new();
         assert_eq!(
             registry.count_for(handshake::EnumProtocol::Play),
-            23,
+            24,
             "a Play packet was added to or dropped from the registry, or two \
              of them now declare the same ID and the set collapsed them"
         );
@@ -240,13 +241,14 @@ mod frame_tests {
         assert_eq!(play::ClientSettings::ID, 0x15);
         assert_eq!(play::game::ClientStatus::ID, 0x16);
         assert_eq!(play::PluginMessage::ID, 0x17);
+        assert_eq!(play::inventory::EnchantItem::ID, 0x11);
         assert_eq!(play::ResourcePackStatus::ID, 0x19);
     }
 
     #[test]
     fn the_gaps_in_the_id_sequence_are_deliberate() {
         let registry = PacketRegistry::new();
-        for unhandled in [0x0C, 0x11, 0x18] {
+        for unhandled in [0x0C, 0x18] {
             let key = PacketKey {
                 state: handshake::EnumProtocol::Play,
                 id: unhandled,

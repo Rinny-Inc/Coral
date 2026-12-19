@@ -13,10 +13,10 @@ use tokio_util::codec::Framed;
 use crate::codec::{
     Codec, PlayerState, kick, send_packet,
     state::play::{
-        crafting_window::reclaim_grid,
         drop_item_in_world,
         handlers::{Flow, PlayCtx},
-        window_ops::close_tile_entity_window,
+        open_slots,
+        windows::close_tile_entity_window,
     },
 };
 
@@ -116,7 +116,7 @@ pub(in crate::codec::state::play) async fn close_window(
         )
         .await;
     }
-    for stack in reclaim_grid(state) {
+    for stack in open_slots::reclaim_open_slots(state) {
         drop_item_in_world(
             stack,
             state.entity_id,

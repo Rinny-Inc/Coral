@@ -8,7 +8,7 @@ pub mod nbt;
 
 pub const FURNACE_COOK_TICKS: i16 = 200;
 
-pub type DamageEvent = (Uuid, f32, i32, f32, i32);
+pub type DamageEvent = (Uuid, f32, i32, f32, i32, i16);
 pub type PingUpdate = (Uuid, i32);
 pub type BlockUpdate = (i32, i32, i32, i32, u8);
 pub type BreakAnimation = (i32, i32, i32, i32, u8);

@@ -368,6 +368,23 @@ impl PacketOut for WindowItems {
 }
 
 #[derive(Debug)]
+pub struct EnchantItem {
+    pub window_id: u8,
+    pub option: u8,
+}
+impl PacketIn for EnchantItem {
+    const ID: i32 = 0x11;
+
+    fn decode(buf: &mut bytes::Bytes) -> std::io::Result<Self> {
+        let mut reader = Reader::new(buf);
+        Ok(EnchantItem {
+            window_id: reader.read_byte(),
+            option: reader.read_byte(),
+        })
+    }
+}
+
+#[derive(Debug)]
 pub struct CreativeInventoryAction {
     pub slot: i16,
     pub item_id: i16,

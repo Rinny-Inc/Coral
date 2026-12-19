@@ -213,3 +213,7 @@ pub fn apply_armor_reduction(damage: f32, total_armor: i32) -> f32 {
     let armor = total_armor.clamp(0, 20) as f32;
     damage * (1.0 - armor * 0.04)
 }
+
+pub fn armor_durability_cost(incoming: f32) -> i16 {
+    ((incoming / 4.0) as i16).max(1)
+}

@@ -37,6 +37,7 @@ pub fn command(player_registry: Arc<PlayerRegistry>, dmg_tx: Arc<Sender<DamageEv
                     target.food,
                     target.food_saturation,
                     target.entity_id,
+                    0,
                 ))
                 .ok();
 

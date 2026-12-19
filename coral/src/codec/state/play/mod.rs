@@ -28,8 +28,8 @@ use coral_protocol::packets::play::{
         ServerDifficulty, SetExperience, UpdateHealth,
     },
     inventory::{
-        ClickWindow, CloseWindow, ConfirmTransaction, CreativeInventoryAction, Inventory,
-        ItemStack, WindowItems, WindowProperty, WindowType,
+        ClickWindow, CloseWindow, ConfirmTransaction, CreativeInventoryAction, EnchantItem,
+        Inventory, ItemStack, SetSlot, WindowItems, WindowProperty, WindowType,
     },
     keepalive::KeepAlive,
     mob::SpawnMob,
@@ -41,6 +41,7 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     effects::{ActiveEffect, EffectKind},
+    enchantment::effect::{Harm, apply_protection},
     entity_tracker::{self, TrackedEntity},
     experience::{self},
     items::{drop_physics::manual_drop_velocity, drops::DroppedItems, potions::PotionEffect},
@@ -64,6 +65,7 @@ use coral_world::{
     weather::WeatherState,
     world::World,
 };
+use rand::RngExt;
 use tokio::{
     net::TcpStream,
     sync::{RwLock, broadcast::Sender},
@@ -78,21 +80,20 @@ use crate::{
         Codec, PlayerState, flush_packets, is_normal_disconnect, kick, send_packet,
         state::play::{
             handlers::{chat, entity, inventory},
-            tile_entity_window::slot_tuple,
-            window_ops::close_tile_entity_window,
+            windows::close_tile_entity_window,
+            windows::tile_entity::slot_tuple,
         },
     },
 };
 use handlers::{PlayCtx, flow, movement as movement_handler, session, world as world_handler};
 
-pub mod crafting_window;
 pub mod drag;
 mod handlers;
 mod interact;
 pub mod inventory_click;
+pub mod open_slots;
 mod ticking;
-pub mod tile_entity_window;
-mod window_ops;
+pub mod windows;
 
 /// How often does the server probes a connection
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -365,6 +366,13 @@ pub async fn play(
                         if packet.is::<ResourcePackStatus>() {
                             let status = decode_or_disconnect!(packet, ResourcePackStatus);
                             flow!(session::resource_pack_status(status, framed, &ctx).await);
+                        }
+
+                        if packet.is::<EnchantItem>() {
+                            input_budget = INPUT_BURST;
+                            let choice = decode_or_disconnect!(packet, EnchantItem);
+                            windows::enchanting::enchant(framed, state, &world, choice.option, choice.window_id).await;
+                            continue;
                         }
 
                         if packet.is::<CreativeInventoryAction>() {
@@ -1136,10 +1144,30 @@ pub async fn play(
                     state.fire_ticks = ticks as i16;
                 }
             }
-            Ok((uuid, health, food, food_saturation, attacker_eid)) = dmg_rx.recv() => {
+            Ok((uuid, health, food, food_saturation, attacker_eid, armor_wear)) = dmg_rx.recv() => {
                 input_budget = INPUT_BURST;
                 if uuid != state.uuid {
                     continue;
+                }
+                if armor_wear > 0 {
+                    let worn = state.damage_armor(armor_wear, &item_registry);
+                    for (idx, _) in &worn {
+                        let packet_slot = (idx - Inventory::ARMOR_HELMET + 5) as i16;
+                        let (item_id, count, metadata, nbt) = state.inventory.slots[*idx].as_ref().map_or((-1, 0, 0, None), |s| {
+                            (s.item_id, s.count, s.metadata, s.nbt.clone())
+                        });
+                        send_packet(framed, SetSlot {
+                            window_id: 0,
+                            slot: packet_slot,
+                            item_id,
+                            count,
+                            metadata,
+                            nbt,
+                        }).await;
+                    }
+                    if worn.iter().any(|(_, broke)| *broke) {
+                        state.sync_armor(&player_registry, &channels.equip_tx).await;
+                    }
                 }
                 state.health = health;
                 state.food = food;
@@ -1291,7 +1319,7 @@ pub async fn play(
         )
         .await;
     }
-    for stack in crafting_window::reclaim_grid(state) {
+    for stack in open_slots::reclaim_open_slots(state) {
         drop_item_in_world(
             stack,
             state.entity_id,
@@ -1811,6 +1839,12 @@ async fn handle_landing(
                 state.gamemode,
                 state.first_position_received
             );
+            let epf = player_registry
+                .get(&state.uuid)
+                .await
+                .map(|p| p.protection_epf[Harm::Fall.slot()])
+                .unwrap_or(0);
+            let damage = apply_protection(damage, epf, rand::rng().random());
             let died = state.damage_player(framed, damage, player_registry).await;
             let sound = if state.fall_distance > 7.0 {
                 "game.player.hurt.fall.big"

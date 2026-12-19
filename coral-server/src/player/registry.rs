@@ -248,12 +248,23 @@ impl PlayerRegistry {
         }
     }
 
-    pub async fn update_armor(&self, uuid: &Uuid, helmet: i16, chest: i16, legs: i16, boots: i16) {
+    pub async fn update_armor(
+        &self,
+        uuid: &Uuid,
+        helmet: i16,
+        chest: i16,
+        legs: i16,
+        boots: i16,
+        protection_epf: [i32; 5],
+        thorns: u8,
+    ) {
         if let Some(p) = self.roster.write().await.by_uuid.get_mut(uuid) {
             p.helmet = helmet;
             p.chestplate = chest;
             p.leggings = legs;
-            p.boots = boots
+            p.boots = boots;
+            p.protection_epf = protection_epf;
+            p.thorns = thorns;
         }
     }
 

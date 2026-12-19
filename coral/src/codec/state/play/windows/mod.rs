@@ -3,10 +3,10 @@ use std::sync::Arc;
 use coral_protocol::packets::play::{
     chat::builder::ChatBuilder,
     entity::TileEntity,
-    inventory::{ClickWindow, OpenWindow, SetSlot, Slot, WindowItems},
+    inventory::{ClickWindow, OpenWindow, SetSlot, Slot, WindowItems, WindowType},
 };
 use coral_server::tile_entities::TileEntityStore;
-use coral_types::ChestAnimation;
+use coral_types::{ChestAnimation, ids::blocks};
 use tokio::{
     net::TcpStream,
     sync::{RwLock, broadcast::Sender},
@@ -14,16 +14,20 @@ use tokio::{
 use tokio_util::codec::Framed;
 
 use crate::codec::{
-    Codec, PlayerState, WindowType, send_packet, state::play::tile_entity_window::TileEntityWindow,
+    Codec, PlayerState, send_packet, state::play::windows::tile_entity::TileEntityWindow,
 };
+
+pub mod crafting;
+pub mod enchanting;
+pub mod tile_entity;
 
 fn blank_tile_entity(block_id: u8) -> Option<TileEntity> {
     match block_id {
-        54 | 146 => Some(TileEntity::Chest {
+        blocks::CHEST | blocks::TRAPPED_CHEST => Some(TileEntity::Chest {
             items: vec![None; 27],
             viewers: 0,
         }),
-        61 | 62 => Some(TileEntity::Furnace {
+        blocks::FURNACE | blocks::LIT_FURNACE => Some(TileEntity::Furnace {
             input: None,
             fuel: None,
             output: None,
@@ -281,7 +285,7 @@ mod blank_tile_entity_tests {
 
     #[test]
     fn everything_it_makes_actually_has_a_window() {
-        use crate::codec::state::play::tile_entity_window::TileEntityWindow;
+        use crate::codec::state::play::windows::tile_entity::TileEntityWindow;
         for id in 0..=255u8 {
             if let Some(tile) = blank_tile_entity(id) {
                 assert!(tile.has_window(), "block {id} made a windowless tile");

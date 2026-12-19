@@ -3,6 +3,45 @@ use std::collections::HashMap;
 use coral_types::ItemInfo;
 use coral_types::ids::{blocks, items};
 
+pub fn silk_touch_drop(block_id: u8, metadata: u8) -> Option<(i16, u8, i16)> {
+    let meta = metadata as i16;
+    Some(match block_id {
+        // Ores drop themselves rather than their resource
+        blocks::COAL_ORE => (items::COAL_ORE, 1, 0),
+        blocks::DIAMOND_ORE => (items::DIAMOND_ORE, 1, 0),
+        blocks::EMERALD_ORE => (items::EMERALD_ORE, 1, 0),
+        blocks::LAPIS_ORE => (items::LAPIS_ORE, 1, 0),
+        blocks::REDSTONE_ORE => (items::REDSTONE_ORE, 1, 0),
+        blocks::LIT_REDSTONE_ORE => (items::REDSTONE_ORE, 1, 0),
+        blocks::QUARTZ_ORE => (items::QUARTZ_ORE, 1, 0),
+
+        // Blocks that would otherwise break down or vanish
+        blocks::STONE if meta == 0 => (items::STONE, 1, 0),
+        blocks::GRASS => (items::GRASS, 1, 0),
+        blocks::MYCELIUM => (items::MYCELIUM, 1, 0),
+        blocks::GLASS => (items::GLASS, 1, 0),
+        blocks::STAINED_GLASS => (items::STAINED_GLASS, 1, meta),
+        blocks::GLASS_PANE => (items::GLASS_PANE, 1, 0),
+        blocks::STAINED_GLASS_PANE => (items::STAINED_GLASS_PANE, 1, meta),
+        blocks::GLOWSTONE => (items::GLOWSTONE, 1, 0),
+        blocks::ICE => (items::ICE, 1, 0),
+        blocks::PACKED_ICE => (items::PACKED_ICE, 1, 0),
+        blocks::BOOKSHELF => (items::BOOKSHELF, 1, 0),
+        blocks::CLAY => (items::CLAY, 1, 0),
+        blocks::MELON_BLOCK => (items::MELON_BLOCK, 1, 0),
+        blocks::SNOW_LAYER => (items::SNOW_LAYER, 1, 0),
+        blocks::SEA_LANTERN => (items::SEA_LANTERN, 1, 0),
+        blocks::ENDER_CHEST => (items::ENDER_CHEST, 1, 0),
+        blocks::LEAVES => (items::LEAVES, 1, meta & 3),
+        blocks::LEAVES2 => (items::LEAVES2, 1, meta & 3),
+        blocks::WEB => (items::WEB, 1, 0),
+        blocks::BROWN_MUSHROOM_BLOCK => (items::BROWN_MUSHROOM_BLOCK, 1, 0),
+        blocks::RED_MUSHROOM_BLOCK => (items::RED_MUSHROOM_BLOCK, 1, 0),
+
+        _ => return None,
+    })
+}
+
 pub fn block_drop(block_id: u8, metadata: u8) -> Option<(i16, u8, i16)> {
     let meta = metadata as i16;
     let wood = meta & 3;

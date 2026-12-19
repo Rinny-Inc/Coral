@@ -81,6 +81,12 @@ impl CraftingGrid {
         self.cells.get(index).and_then(Option::as_ref)
     }
 
+    pub fn drain_cells(&mut self) -> Vec<ItemStack> {
+        let taken = self.cells.iter_mut().filter_map(Option::take).collect();
+        *self = CraftingGrid::player();
+        taken
+    }
+
     pub fn set(&mut self, index: usize, stack: Option<ItemStack>) {
         if let Some(cell) = self.cells.get_mut(index) {
             *cell = stack;

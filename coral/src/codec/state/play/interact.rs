@@ -46,7 +46,10 @@ use crate::{
     Channels,
     codec::{
         Codec, PlayerState, send_packet,
-        state::play::{crafting_window::open_crafting_window, window_ops::open_tile_entity_window},
+        state::play::windows::{
+            crafting::open_crafting_window, enchanting::open_enchanting_window,
+            open_tile_entity_window,
+        },
     },
     fluid_sim::{FluidQueue, queue_fluid_update},
 };
@@ -786,6 +789,18 @@ pub async fn try_with_block(
         blocks::CRAFTING_TABLE => {
             if !(state.is_sneaking && place.held_item_id > 0) {
                 return open_crafting_window(framed, state, recipes).await;
+            }
+            false
+        }
+        blocks::ENCHANTING_TABLE => {
+            if !(state.is_sneaking && place.held_item_id > 0) {
+                return open_enchanting_window(
+                    framed,
+                    state,
+                    world,
+                    (place.x, place.y as i32, place.z),
+                )
+                .await;
             }
             false
         }

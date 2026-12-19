@@ -2,16 +2,16 @@ use std::time::Instant;
 
 use coral_protocol::packets::play::{
     block::{DigStatus, HeldItemChange, PlayerBlockPlacement, PlayerDig},
-    inventory::ItemStack,
+    inventory::{Inventory, ItemStack},
 };
 use coral_server::{
     bounding_box::EntityBounds,
-    enchantment::{self, effect},
+    enchantment::{self, effect, level_of},
     entity_tracker::TrackedEntity,
     experience::{self, XpOrb},
     items::{
         drop_physics::break_drop_velocity,
-        drops::{block_drop, fortune_applies},
+        drops::{block_drop, fortune_applies, silk_touch_drop},
     },
     mining::{break_time_ticks, can_harvest},
     player::registry::next_entity_id,
@@ -244,6 +244,14 @@ fn held_efficiency(state: &PlayerState) -> u8 {
         .unwrap_or(0)
 }
 
+fn helmet_aqua_affinity(state: &PlayerState) -> bool {
+    state.inventory.slots[Inventory::ARMOR_HELMET]
+        .as_ref()
+        .map(|stack| level_of(stack, enchantment::AQUA_AFFINITY))
+        .unwrap_or(0)
+        > 0
+}
+
 async fn start_dig(dig: &PlayerDig, state: &mut PlayerState, ctx: &PlayCtx<'_>) -> Flow {
     let block = ctx.world.get(dig.x, dig.y, dig.z).await;
 
@@ -278,6 +286,7 @@ async fn start_dig(dig: &PlayerDig, state: &mut PlayerState, ctx: &PlayCtx<'_>) 
         in_water,
         state.was_on_ground,
         held_efficiency(state),
+        helmet_aqua_affinity(state),
     );
 
     state.breaking_block = Some((dig.x, dig.y as i32, dig.z));
@@ -320,6 +329,7 @@ async fn finish_dig(
             in_water,
             state.was_on_ground,
             held_efficiency(state),
+            helmet_aqua_affinity(state),
         );
         let elapsed = (state.tick_count - state.breaking_started_tick).max(0) as u32;
 
@@ -378,15 +388,24 @@ async fn finish_dig(
                 block.id,
             );
 
+            let silk = state.inventory.slots[state.held_slot as usize]
+                .as_ref()
+                .map(|stack| level_of(stack, enchantment::SILK_TOUCH))
+                .unwrap_or(0)
+                > 0;
+            let silked = silk
+                .then(|| silk_touch_drop(block.id, block.metadata))
+                .flatten();
+
             if can_drop
                 && let Some((drop_id, drop_count, drop_metadata)) =
-                    block_drop(block.id, block.metadata)
+                    silked.or_else(|| block_drop(block.id, block.metadata))
             {
                 let fortune = state.inventory.slots[state.held_slot as usize]
                     .as_ref()
                     .map(|stack| enchantment::level_of(stack, enchantment::FORTUNE))
                     .unwrap_or(0);
-                let drop_count = if fortune > 0 && fortune_applies(block.id) {
+                let drop_count = if silked.is_none() && fortune > 0 && fortune_applies(block.id) {
                     let roll = rand::rng().random_range(0..fortune + 2);
                     drop_count.saturating_mul(effect::fortune_multiplier(fortune, roll))
                 } else {

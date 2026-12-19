@@ -16,7 +16,10 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     bounding_box::EntityBounds,
-    enchantment::effect,
+    effects::EffectKind,
+    enchantment::effect::{
+        self, Harm, THORNS_EXTRA_DURABILITY, apply_protection, thorns_damage, thorns_procs,
+    },
     entity_sync::{Encoded, encode, needs_sync},
     entity_tracker::{EntityTracker, TrackedEntity},
     experience::{XpOrb, orb_split},
@@ -31,6 +34,8 @@ use coral_server::{
     },
     growth::{self, FarmlandOutcome, ReedOutcome, farmland_outcome, reed_outcome},
     items::{
+        ItemRegistry,
+        armor::{self, apply_armor_reduction, armor_durability_cost},
         drops::{DroppedItems, block_drop},
         physics::{ItemMotion, step as item_step},
     },
@@ -485,17 +490,85 @@ async fn forget_unreachable_chunks(
 
 const PEARL_FALL_DAMAGE: f32 = 5.0;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Blockable {
+    /// Armor reduces hit and wears by a quarter of it
+    ByArmor(Harm),
+    /// Armor neither reduce nor notices it
+    Never,
+}
+
 async fn hurt_player(
     target: &NearbyPlayer,
     damage: f32,
     attacker_entity_id: i32,
     player_registry: &Arc<PlayerRegistry>,
+    item_registry: &Arc<ItemRegistry>,
     channels: &Channels,
+    blockable: Blockable,
 ) {
     let Some(hit) = player_registry.get_by_entity_id(target.entity_id).await else {
         return;
     };
-    let new_health = (hit.health - damage).max(0.0);
+    let (reduced, wear) = match blockable {
+        Blockable::Never => (damage, 0),
+        Blockable::ByArmor(harm) => {
+            let armor = armor::total_defense(
+                item_registry,
+                hit.helmet,
+                hit.chestplate,
+                hit.leggings,
+                hit.boots,
+            );
+            let resistance = player_registry
+                .get_effects(&target.uuid)
+                .await
+                .iter()
+                .find(|e| e.kind == EffectKind::Resistance)
+                .map(|e| 0.2 * (e.amplifier + 1) as f32)
+                .unwrap_or(0.0);
+            let after_armor = apply_armor_reduction(damage, armor) * (1.0 - resistance);
+            let roll = rand::rng().random::<f32>();
+            (
+                apply_protection(after_armor, hit.protection_epf[harm.slot()], roll),
+                armor_durability_cost(damage),
+            )
+        }
+    };
+    let new_health = (hit.health - reduced).max(0.0);
+
+    let mut wear = wear;
+    if blockable != Blockable::Never && thorns_procs(hit.thorns, rand::rng().random()) {
+        let four = rand::rng().random_range(0..4u8);
+        let reflected = thorns_damage(hit.thorns, four);
+        if let Some(shooter) = player_registry
+            .get_by_entity_id(attacker_entity_id)
+            .await
+            .filter(|_| attacker_entity_id >= 0)
+        {
+            let shooter_health = (shooter.health - reflected).max(0.0);
+            player_registry
+                .update_health(
+                    &shooter.uuid,
+                    shooter.health,
+                    shooter.food,
+                    shooter.food_saturation,
+                )
+                .await;
+            channels
+                .dmg_tx
+                .send((
+                    shooter.uuid,
+                    shooter_health,
+                    shooter.food,
+                    shooter.food_saturation,
+                    target.entity_id,
+                    0,
+                ))
+                .ok();
+        }
+        wear += THORNS_EXTRA_DURABILITY;
+    }
 
     player_registry
         .update_health(&target.uuid, new_health, hit.food, hit.food_saturation)
@@ -508,6 +581,7 @@ async fn hurt_player(
             hit.food,
             hit.food_saturation,
             attacker_entity_id,
+            wear,
         ))
         .ok();
 }
@@ -516,6 +590,7 @@ async fn arrow_struck_player(
     proj: &Projectile,
     target: &NearbyPlayer,
     player_registry: &Arc<PlayerRegistry>,
+    item_registry: &Arc<ItemRegistry>,
     channels: &Channels,
     to_remove: &mut Vec<i32>,
 ) {
@@ -530,7 +605,9 @@ async fn arrow_struck_player(
         damage as f32,
         proj.owner_entity_id,
         player_registry,
+        item_registry,
         channels,
+        Blockable::ByArmor(Harm::Projectile),
     )
     .await;
 
@@ -552,6 +629,7 @@ pub fn spawn_projectile_task(
     projectiles: Arc<RwLock<Vec<Projectile>>>,
     world: Arc<World>,
     player_registry: Arc<PlayerRegistry>,
+    item_registry: Arc<ItemRegistry>,
     entity_tracker: Arc<RwLock<EntityTracker>>,
     item_spawn_times: Arc<RwLock<HashMap<i32, Instant>>>,
     item_positions: Arc<RwLock<DroppedItems>>,
@@ -732,6 +810,7 @@ pub fn spawn_projectile_task(
                                         proj,
                                         target,
                                         &player_registry,
+                                        &item_registry,
                                         &channels,
                                         &mut to_remove,
                                     )
@@ -777,7 +856,9 @@ pub fn spawn_projectile_task(
                                         damage,
                                         proj.owner_entity_id,
                                         &player_registry,
+                                        &item_registry,
                                         &channels,
+                                        Blockable::ByArmor(Harm::Fire),
                                     )
                                     .await;
                                 }
@@ -805,7 +886,9 @@ pub fn spawn_projectile_task(
                                         0.0,
                                         proj.owner_entity_id,
                                         &player_registry,
+                                        &item_registry,
                                         &channels,
+                                        Blockable::Never,
                                     )
                                     .await;
                                 }
@@ -827,7 +910,9 @@ pub fn spawn_projectile_task(
                                         0.0,
                                         proj.owner_entity_id,
                                         &player_registry,
+                                        &item_registry,
                                         &channels,
+                                        Blockable::Never,
                                     )
                                     .await;
                                 }
@@ -924,7 +1009,12 @@ pub fn spawn_projectile_task(
                 };
                 channels.teleport_rq_tx.send((thrower.uuid, x, y, z)).ok();
 
-                let new_health = (thrower.health - PEARL_FALL_DAMAGE).max(0.0);
+                let fall = apply_protection(
+                    PEARL_FALL_DAMAGE,
+                    thrower.protection_epf[Harm::Fall.slot()],
+                    rand::rng().random(),
+                );
+                let new_health = (thrower.health - fall).max(0.0);
                 player_registry
                     .update_health(
                         &thrower.uuid,
@@ -941,6 +1031,7 @@ pub fn spawn_projectile_task(
                         thrower.food,
                         thrower.food_saturation,
                         owner_eid,
+                        0,
                     ))
                     .ok();
             }
@@ -1248,6 +1339,7 @@ pub fn spawn_explosion_task(
     world: Arc<World>,
     block_registry: Arc<BlockRegistry>,
     player_registry: Arc<PlayerRegistry>,
+    item_registry: Arc<ItemRegistry>,
     mob_registry: Arc<MobRegistry>,
     entity_tracker: Arc<RwLock<EntityTracker>>,
     item_spawn_times: Arc<RwLock<HashMap<i32, Instant>>>,
@@ -1356,13 +1448,33 @@ pub fn spawn_explosion_task(
                 if player.gamemode == GameMode::Creative {
                     continue;
                 }
-                let health = (player.health - damage).max(0.0);
+                let armor = armor::total_defense(
+                    &item_registry,
+                    player.helmet,
+                    player.chestplate,
+                    player.leggings,
+                    player.boots,
+                );
+                let after_armor = apply_armor_reduction(damage, armor);
+                let reduced = apply_protection(
+                    after_armor,
+                    player.protection_epf[Harm::Blast.slot()],
+                    rand::rng().random(),
+                );
+                let health = (player.health - reduced).max(0.0);
                 player_registry
                     .update_health(&player.uuid, health, player.food, player.food_saturation)
                     .await;
                 channels
                     .dmg_tx
-                    .send((player.uuid, health, player.food, player.food_saturation, -1))
+                    .send((
+                        player.uuid,
+                        health,
+                        player.food,
+                        player.food_saturation,
+                        -1,
+                        armor_durability_cost(damage),
+                    ))
                     .ok();
             }
 

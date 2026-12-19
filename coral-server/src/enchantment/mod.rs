@@ -2,6 +2,7 @@ use coral_protocol::packets::play::inventory::ItemStack;
 use coral_world::nbt::NbtTag;
 
 pub mod effect;
+pub mod enchanting;
 
 macro_rules! enchantments {
     ($($konst:ident = $id:literal, $name:literal, $display:literal, max $max:literal, weight $weight:literal, $cat:ident, cost ($mina:literal, $minb:literal)..($maxa:literal, $maxb:literal), excludes [$($excl:literal),*];)+) => {

@@ -1,5 +1,5 @@
 use coral_protocol::packets::play::inventory::{
-    ClickWindow, ConfirmTransaction, CreativeInventoryAction, Inventory, ItemStack,
+    ClickWindow, ConfirmTransaction, CreativeInventoryAction, Inventory, ItemStack, WindowType,
 };
 use coral_types::GameMode;
 use coral_types::ids::EMPTY_SLOT;
@@ -10,10 +10,13 @@ use crate::codec::{
     Codec, PlayerState, send_packet,
     state::play::{
         PlayCtx,
-        crafting_window::{CraftClick, CraftDeps, handle_crafting_click},
         handlers::Flow,
         inventory_click, spawn_dropped_item,
-        window_ops::handle_tile_entity_click,
+        windows::{
+            crafting::{CraftClick, CraftDeps, handle_crafting_click},
+            enchanting::{self, remap_inventory_click, send_window_items},
+            handle_tile_entity_click,
+        },
     },
 };
 
@@ -77,6 +80,12 @@ pub(in crate::codec::state::play) async fn click_window(
         return Flow::Continue;
     }
 
+    if enchanting::handle_click(framed, state, ctx.world, &click).await {
+        return Flow::Continue;
+    }
+
+    let click = remap_inventory_click(state, click);
+
     let deps = CraftDeps {
         recipes: ctx.recipes,
         items: ctx.item_registry,
@@ -133,9 +142,12 @@ pub(in crate::codec::state::play) async fn click_window(
                 .await;
         }
         inventory_click::ClickOutcome::Applied => {}
-        inventory_click::ClickOutcome::Resync => {
-            state.send_full_inventory(framed).await;
-        }
+        inventory_click::ClickOutcome::Resync => match state.open_window {
+            Some(WindowType::Enchanting { .. }) => {
+                send_window_items(framed, state).await;
+            }
+            _ => state.send_full_inventory(framed).await,
+        },
     }
     if Inventory::packet_to_internal(click.slot) == Some(state.held_slot as usize) {
         let held = state.inventory.slots[state.held_slot as usize]

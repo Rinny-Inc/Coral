@@ -10,15 +10,19 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     effects::EffectKind,
-    enchantment::{self, effect},
+    enchantment::{
+        self,
+        effect::{self, Harm, THORNS_EXTRA_DURABILITY, apply_protection},
+    },
     entity_tracker::TrackedEntity,
     experience::XpOrb,
-    items::armor::{apply_armor_reduction, total_defense},
+    items::armor::{apply_armor_reduction, armor_durability_cost, total_defense},
     mob::{MobType, kill_with_looting},
     player::registry::next_entity_id,
 };
 use coral_types::{GameMode, dist3};
 use coral_world::spawn;
+use rand::RngExt;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
@@ -291,9 +295,43 @@ pub(in crate::codec::state::play) async fn use_entity(
                         .map(|e| 0.2 * (e.amplifier + 1) as f32)
                         .unwrap_or(0.0);
 
-                    let damage =
+                    let mut thorns_wear = 0i16;
+                    let after_armor =
                         apply_armor_reduction(raw_damage, total_armor) * (1.0 - resistance);
+                    let damage = apply_protection(
+                        after_armor,
+                        target.protection_epf[Harm::Generic.slot()],
+                        rand::rng().random(),
+                    );
                     let new_health = (target.health - damage).max(0.0);
+
+                    if effect::thorns_procs(target.thorns, rand::rng().random()) {
+                        let four = rand::rng().random_range(0..4u8);
+                        let reflected = effect::thorns_damage(target.thorns, four);
+                        state.health = (state.health - reflected).max(0.0);
+                        send_packet(
+                            framed,
+                            UpdateHealth {
+                                health: state.health,
+                                food: state.food,
+                                food_saturation: state.food_saturation,
+                            },
+                        )
+                        .await;
+                        ctx.player_registry
+                            .update_health(
+                                &state.uuid,
+                                state.health,
+                                state.food,
+                                state.food_saturation,
+                            )
+                            .await;
+                        ctx.channels
+                            .sound_tx
+                            .send(("damage.thorns", target.x, target.y, target.z, 0.5, 63))
+                            .ok();
+                        thorns_wear = THORNS_EXTRA_DURABILITY;
+                    }
 
                     ctx.player_registry
                         .update_health(&target.uuid, new_health, state.food, state.food_saturation)
@@ -347,6 +385,7 @@ pub(in crate::codec::state::play) async fn use_entity(
                             target.food,
                             target.food_saturation,
                             state.entity_id,
+                            armor_durability_cost(raw_damage) + thorns_wear,
                         ))
                         .ok();
 

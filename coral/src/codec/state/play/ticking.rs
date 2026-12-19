@@ -2,11 +2,15 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use coral_config::Config;
 use coral_protocol::packets::play::{
-    chat::builder::ChatBuilder, entity::MetadataValue, game::UpdateHealth, inventory::SetSlot,
+    chat::builder::ChatBuilder,
+    entity::MetadataValue,
+    game::UpdateHealth,
+    inventory::{Inventory, SetSlot},
 };
 use coral_server::{
     bounding_box::EntityBounds,
     effects::EffectKind,
+    enchantment::{self, effect::respiration_spend_air, level_of},
     entity_tracker::EntityTracker,
     items::{ItemRegistry, drops::DroppedItems},
     player::{Player, registry::PlayerRegistry},
@@ -426,7 +430,15 @@ async fn tick_drowning(
     let can_drown = state.gamemode == GameMode::Survival && !state.is_flying;
     if submerged && can_drown {
         if state.air_ticks > 0 {
-            state.air_ticks -= 1;
+            let respiration = Inventory::ARMOR_SLOTS
+                .filter_map(|idx| state.inventory.slots[idx].as_ref())
+                .map(|stack| level_of(stack, enchantment::RESPIRATION))
+                .max()
+                .unwrap_or(0);
+            let roll = rand::rng().random_range(0..=respiration);
+            if respiration_spend_air(respiration, roll) {
+                state.air_ticks -= 1;
+            }
         } else {
             // out of air -> take damage every 20 ticks
             if state.tick_count % 20 == 0 {

@@ -1,11 +1,11 @@
 use coral_protocol::packets::play::{
     entity::TileEntity,
-    inventory::{ClickWindow, ItemStack, Slot},
+    inventory::{ClickWindow, ItemStack, Slot, WindowType},
 };
 use coral_server::smelting::fuel_burn_ticks;
 
 use crate::codec::{
-    PlayerState, WindowType,
+    PlayerState,
     state::play::drag::{DragPhase, drag_paint, plan_drag},
 };
 
