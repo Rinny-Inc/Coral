@@ -15,7 +15,7 @@ use coral_server::{
     },
     mining::{break_time_ticks, can_harvest},
     player::registry::next_entity_id,
-    projectile::{Projectile, ProjectileKind, power_damage_rating, throw_origin},
+    projectile::{Arrow, Projectile, ProjectileKind, power_damage_rating, throw_origin},
     reach,
 };
 use coral_types::ids::{EMPTY_SLOT, items};
@@ -608,9 +608,18 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
             let proj = Projectile {
                 entity_id: arrow_eid,
                 owner_entity_id: state.entity_id,
-                kind: ProjectileKind::Arrow {
+                kind: ProjectileKind::Arrow(Arrow {
                     critical: power >= 1.0,
-                },
+                    free_shot,
+                    damage_rating: power_damage_rating(power_level),
+                    knockback_strength: punch,
+                    burn_ticks: if flaming {
+                        effect::FLAME_TARGET_BURN_TICKS
+                    } else {
+                        0
+                    },
+                    ticks_in_ground: None,
+                }),
                 x: arrow_origin.0,
                 y: arrow_origin.1,
                 z: arrow_origin.2,
@@ -618,15 +627,6 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
                 vy: dy * speed + state.velocity.1.max(0.0),
                 vz: dz * speed + state.velocity.2,
                 ticks_alive: 0,
-                ticks_in_ground: None,
-                free_shot,
-                damage_rating: power_damage_rating(power_level),
-                knockback_strength: punch,
-                burn_ticks: if flaming {
-                    effect::FLAME_TARGET_BURN_TICKS
-                } else {
-                    0
-                },
             };
 
             ctx.projectiles.write().await.push(proj.clone());
@@ -635,9 +635,7 @@ async fn shoot_or_finish_eating(state: &mut PlayerState, ctx: &PlayCtx<'_>) -> F
                 .send((
                     arrow_eid,
                     state.entity_id,
-                    ProjectileKind::Arrow {
-                        critical: power >= 1.0,
-                    },
+                    proj.kind.clone(),
                     proj.x,
                     proj.y,
                     proj.z,

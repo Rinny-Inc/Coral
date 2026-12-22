@@ -290,6 +290,11 @@ pub async fn play(
     };
 
     loop {
+        if let Some((hx, hy, hz, stack, xp)) = state.pending_catch.take()
+            && let Some(p) = ctx.player_registry.get(&state.uuid).await
+        {
+            spawn_catch(&p, (hx, hy, hz), stack, xp, &ctx).await;
+        }
         if framed.codec().pending_writes > 0 && last_flush.elapsed() >= MAX_HOLD {
             flush_packets(framed).await;
             last_flush = Instant::now();
@@ -420,7 +425,7 @@ pub async fn play(
 
                         if packet.is::<PluginMessage>() {
                             let plugin = decode_or_disconnect!(packet, PluginMessage);
-                            flow!(session::plugin_message(plugin, framed, state).await);
+                            flow!(session::plugin_message(plugin, framed, state, &item_registry).await);
                         }
 
                         tracing::warn!("Unhandled packet: {:?}", packet);
@@ -528,14 +533,14 @@ pub async fn play(
                     .build();
                 send_packet(framed, ChatMessageOut::from_json(&json)).await;
             }
-            Ok((x, y, z, viewers)) = chest_anim_rx.recv() => { // TODO: add block_id
+            Ok((x, y, z, viewers, block_type)) = chest_anim_rx.recv() => {
                 input_budget = INPUT_BURST;
                 if state.loaded_chunks.contains(&((x >> 4), (z >> 4))) {
                     send_packet(framed, BlockAction {
                         x, y, z,
                         action_id: 1,
                         action_param: viewers,
-                        block_type: 54, // TODO: do I need trapped chest id??
+                        block_type: block_type as i32,
                     }).await;
                 }
             }
@@ -1337,7 +1342,7 @@ pub async fn play(
         if let Some(idx) = Inventory::packet_to_internal(i)
             && let Some(slot) = &state.inventory.slots[idx]
         {
-            inventory_data.push((i, slot.item_id, slot.count, slot.metadata));
+            inventory_data.push((i, slot.clone()));
         }
     }
     if let Some(p) = player_registry.get(&state.uuid).await {
@@ -1352,6 +1357,7 @@ pub async fn play(
             food_saturation: state.food_saturation,
             gamemode: u8::from(state.gamemode),
             inventory: inventory_data,
+            ender_items: state.ender_items.clone(),
             held_slot: state.held_slot,
             xp_total: state.xp_total,
             bed_spawn: state.bed_spawn,
@@ -1390,6 +1396,60 @@ pub async fn play(
         state.name,
         player_registry.get_online_count().await
     );
+}
+
+async fn spawn_catch(
+    p: &coral_server::player::Player,
+    hook: (f64, f64, f64),
+    stack: ItemStack,
+    experience: i32,
+    ctx: &PlayCtx<'_>,
+) {
+    let (hx, hy, hz) = hook;
+    let (dx, dy, dz) = (p.x - hx, p.y - hy, p.z - hz);
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    let velocity = (dx * 0.1, dy * 0.1 + distance.sqrt() * 0.08, dz * 0.1);
+
+    let drop_eid = next_entity_id();
+    ctx.entity_tracker.write().await.track(TrackedEntity::item(
+        drop_eid,
+        hx,
+        hy,
+        hz,
+        ctx.config.tracking.item,
+    ));
+    ctx.item_spawn_times
+        .write()
+        .await
+        .insert(drop_eid, Instant::now());
+    ctx.item_positions.write().await.insert((
+        drop_eid,
+        hx,
+        hy,
+        hz,
+        stack.item_id,
+        stack.count,
+        stack.metadata,
+    ));
+    ctx.channels
+        .item_tx
+        .send((
+            drop_eid,
+            hx,
+            hy,
+            hz,
+            stack.item_id,
+            stack.count,
+            stack.metadata,
+            velocity.0,
+            velocity.1,
+            velocity.2,
+        ))
+        .ok();
+    ctx.channels
+        .xp_orb_spawn_tx
+        .send((next_entity_id(), p.x, p.y + 0.5, p.z + 0.5, experience))
+        .ok();
 }
 
 async fn spawn_dropped_item(

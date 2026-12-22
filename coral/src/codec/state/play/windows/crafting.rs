@@ -58,11 +58,7 @@ impl CraftLayout {
 
         match self {
             Self::Player => Inventory::packet_to_internal(slot).map(CraftSlot::Inventory),
-            Self::Bench => match slot {
-                10..=36 => Some(CraftSlot::Inventory((slot - 10 + 9) as usize)),
-                37..=45 => Some(CraftSlot::Inventory((slot - 37) as usize)),
-                _ => None,
-            },
+            Self::Bench => super::slots::inventory_index(10, slot).map(CraftSlot::Inventory),
         }
     }
 }

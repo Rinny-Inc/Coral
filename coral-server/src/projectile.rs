@@ -44,19 +44,84 @@ pub struct Projectile {
     pub vy: f64,
     pub vz: f64,
     pub ticks_alive: u32,
+}
+impl Projectile {
+    pub fn arrow(&self) -> Option<&Arrow> {
+        match &self.kind {
+            ProjectileKind::Arrow(arrow) => Some(arrow),
+            _ => None,
+        }
+    }
+
+    pub fn arrow_mut(&mut self) -> Option<&mut Arrow> {
+        match &mut self.kind {
+            ProjectileKind::Arrow(arrow) => Some(arrow),
+            _ => None,
+        }
+    }
+
+    pub fn hook(&self) -> Option<&Hook> {
+        match &self.kind {
+            ProjectileKind::FishingHook(hook) => Some(hook),
+            _ => None,
+        }
+    }
+
+    pub fn hook_mut(&mut self) -> Option<&mut Hook> {
+        match &mut self.kind {
+            ProjectileKind::FishingHook(hook) => Some(hook),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arrow {
+    pub critical: bool,
     pub ticks_in_ground: Option<u32>,
     pub free_shot: bool,
     pub damage_rating: f64,
     pub knockback_strength: u8,
     pub burn_ticks: u32,
 }
+impl Arrow {
+    pub const FLAGS_INDEX: u8 = 16;
+    pub const CRITICAL_BIT: u8 = 0x1;
+    pub const BASE_DAMAGE: f64 = 2.0;
 
-#[derive(Debug, Clone, Copy)]
+    pub fn shot(critical: bool) -> Self {
+        Arrow {
+            critical,
+            ticks_in_ground: None,
+            free_shot: false,
+            damage_rating: Self::BASE_DAMAGE,
+            knockback_strength: 0,
+            burn_ticks: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Hook {
+    pub bite_ticks: i32,
+    pub catchable_ticks: i32,
+    pub lure: u8,
+    pub luck_of_the_sea: u8,
+}
+impl Hook {
+    pub fn cast(lure: u8, luck_of_the_sea: u8) -> Self {
+        Self {
+            lure,
+            luck_of_the_sea,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProjectileKind {
-    Arrow {
-        critical: bool,
-    },
-    FishingHook,
+    Arrow(Arrow),
+    FishingHook(Hook),
     SplashPotion(i16),
     Snowball,
     Egg,
@@ -74,14 +139,10 @@ pub enum ProjectileKind {
     },
 }
 impl ProjectileKind {
-    pub const ARROW_FLAGS_INDEX: u8 = 16;
-    pub const ARROW_CRITICAL_BIT: u8 = 0x1;
-    pub const ARROW_BASE_DAMAGE: f64 = 2.0;
-
     pub fn entity_id(&self) -> u8 {
         match self {
-            Self::Arrow { .. } => 60,
-            Self::FishingHook => 90,
+            Self::Arrow(..) => 60,
+            Self::FishingHook(..) => 90,
             Self::SplashPotion(_) => 73,
             Self::Snowball => 61,
             Self::Egg => 62,
@@ -96,15 +157,15 @@ impl ProjectileKind {
 
     pub fn spawn_metadata(&self) -> Option<(u8, u8)> {
         match self {
-            Self::Arrow { critical: true } => {
-                Some((Self::ARROW_FLAGS_INDEX, Self::ARROW_CRITICAL_BIT))
+            Self::Arrow(Arrow { critical: true, .. }) => {
+                Some((Arrow::FLAGS_INDEX, Arrow::CRITICAL_BIT))
             }
             _ => None,
         }
     }
 
     pub fn is_critical(&self) -> bool {
-        matches!(self, Self::Arrow { critical: true })
+        matches!(self, Self::Arrow(Arrow { critical: true, .. }))
     }
 
     pub fn sends_velocity_update(&self) -> bool {
@@ -135,8 +196,8 @@ impl ProjectileKind {
 
     pub fn sync_ticks(&self) -> u32 {
         match self {
-            Self::Arrow { .. } => ARROW_SYNC_TICKS,
-            Self::FishingHook => FISHING_HOOK_SYNC_TICKS,
+            Self::Arrow(..) => ARROW_SYNC_TICKS,
+            Self::FishingHook(..) => FISHING_HOOK_SYNC_TICKS,
             Self::EnderEye { .. } => ENDER_EYE_SYNC_TICKS,
             _ => THROWN_SYNC_TICKS,
         }
@@ -157,29 +218,29 @@ impl ProjectileKind {
     pub fn collides_with_entities(&self) -> bool {
         !matches!(
             self,
-            Self::EnderEye { .. } | Self::Firework { .. } | Self::FishingHook
+            Self::EnderEye { .. } | Self::Firework { .. } | Self::FishingHook(..)
         )
     }
 
     pub fn gravity(&self) -> f64 {
         match self {
-            Self::Arrow { .. } | Self::SplashPotion(_) => 0.05,
+            Self::Arrow(..) | Self::SplashPotion(_) => 0.05,
             Self::ExperienceBottle => 0.07,
-            Self::FishingHook | Self::Snowball | Self::Egg | Self::EnderPearl => 0.03,
+            Self::FishingHook(..) | Self::Snowball | Self::Egg | Self::EnderPearl => 0.03,
             Self::Fireball { .. } | Self::EnderEye { .. } | Self::Firework { .. } => 0.0,
         }
     }
 
     pub fn spawn_data(&self, owner_entity_id: i32, own_entity_id: i32) -> i32 {
         match self {
-            Self::Arrow { .. } => {
+            Self::Arrow(..) => {
                 if owner_entity_id == 0 {
                     own_entity_id
                 } else {
                     owner_entity_id + 1
                 }
             }
-            Self::FishingHook => {
+            Self::FishingHook(..) => {
                 if owner_entity_id == 0 {
                     own_entity_id
                 } else {
@@ -237,7 +298,7 @@ pub fn arrow_collect(
 }
 
 pub fn arrow_base_damage(speed: f64) -> i32 {
-    arrow_damage(speed, ProjectileKind::ARROW_BASE_DAMAGE)
+    arrow_damage(speed, Arrow::BASE_DAMAGE)
 }
 
 pub fn arrow_damage(speed: f64, rating: f64) -> i32 {
@@ -246,9 +307,9 @@ pub fn arrow_damage(speed: f64, rating: f64) -> i32 {
 
 pub fn power_damage_rating(level: u8) -> f64 {
     if level == 0 {
-        return ProjectileKind::ARROW_BASE_DAMAGE;
+        return Arrow::BASE_DAMAGE;
     }
-    ProjectileKind::ARROW_BASE_DAMAGE + level as f64 * 0.5 + 0.5
+    Arrow::BASE_DAMAGE + level as f64 * 0.5 + 0.5
 }
 
 pub fn arrow_critical_bonus_range(base_damage: i32) -> i32 {
@@ -439,6 +500,75 @@ pub fn firework_lifetime(flight_stages: u8, rolls: (u32, u32)) -> u32 {
 }
 
 #[cfg(test)]
+mod payload_tests {
+    use super::*;
+
+    #[test]
+    fn a_projectile_is_no_bigger_than_its_shared_state() {
+        assert_eq!(size_of::<Projectile>(), 96, "on a 64-bit target");
+        assert_eq!(size_of::<ProjectileKind>(), 32);
+        assert!(size_of::<Arrow>() <= 24);
+        assert!(size_of::<Hook>() <= 16);
+    }
+
+    fn at_origin(kind: ProjectileKind) -> Projectile {
+        Projectile {
+            entity_id: 1,
+            owner_entity_id: 2,
+            kind,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            ticks_alive: 0,
+        }
+    }
+
+    #[test]
+    fn arrow_and_hook_state_is_reachable_only_from_its_own_kind() {
+        let mut arrow = at_origin(ProjectileKind::Arrow(Arrow::shot(true)));
+        assert!(arrow.arrow().is_some());
+        assert!(arrow.hook().is_none());
+        assert!(arrow.hook_mut().is_none());
+
+        let mut hook = at_origin(ProjectileKind::FishingHook(Hook::cast(2, 1)));
+        assert!(hook.arrow().is_none());
+        assert!(hook.arrow_mut().is_none());
+        assert_eq!(hook.hook().map(|h| h.lure), Some(2));
+
+        let mut snowball = at_origin(ProjectileKind::Snowball);
+        assert!(snowball.arrow().is_none());
+        assert!(snowball.arrow_mut().is_none());
+        assert!(snowball.hook().is_none());
+        assert!(snowball.hook_mut().is_none());
+    }
+
+    #[test]
+    fn clearing_critical_on_landing_keeps_the_rest_of_the_arrow() {
+        let mut proj = at_origin(ProjectileKind::Arrow(Arrow {
+            critical: true,
+            burn_ticks: 100,
+            knockback_strength: 2,
+            damage_rating: 4.0,
+            ..Arrow::shot(true)
+        }));
+
+        let arrow = proj.arrow_mut().expect("an arrow");
+        arrow.ticks_in_ground = Some(0);
+        assert!(std::mem::take(&mut arrow.critical), "was critical");
+
+        let arrow = proj.arrow().expect("still an arrow");
+        assert!(!arrow.critical, "the trail stops");
+        assert_eq!(arrow.ticks_in_ground, Some(0), "and it stays put");
+        assert_eq!(arrow.burn_ticks, 100, "Flame survives the landing");
+        assert_eq!(arrow.knockback_strength, 2, "and Punch");
+        assert_eq!(arrow.damage_rating, 4.0, "and Power");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -572,7 +702,7 @@ mod tests {
 
         let mut last = level;
         for _ in 0..5 {
-            vy -= ProjectileKind::Arrow { critical: false }.gravity();
+            vy -= ProjectileKind::Arrow(Arrow::shot(false)).gravity();
             let (_, pitch) = rotation(0.0, vy, 1.0);
             assert!(
                 pitch < last,
@@ -584,8 +714,8 @@ mod tests {
 
     #[test]
     fn the_object_types_are_the_1_8_ids() {
-        assert_eq!(ProjectileKind::Arrow { critical: false }.entity_id(), 60);
-        assert_eq!(ProjectileKind::FishingHook.entity_id(), 90);
+        assert_eq!(ProjectileKind::Arrow(Arrow::shot(false)).entity_id(), 60);
+        assert_eq!(ProjectileKind::FishingHook(Hook::default()).entity_id(), 90);
         assert_eq!(ProjectileKind::SplashPotion(0).entity_id(), 73);
     }
 
@@ -726,7 +856,7 @@ mod tests {
 
         #[test]
         fn a_bobber_carries_its_angler_so_the_client_can_build_it() {
-            let hook = ProjectileKind::FishingHook;
+            let hook = ProjectileKind::FishingHook(Hook::default());
             assert_eq!(hook.spawn_data(7, 12), 7);
             assert_eq!(hook.spawn_data(0, 12), 12);
         }
@@ -734,11 +864,11 @@ mod tests {
         #[test]
         fn an_arrow_carries_its_shooter_plus_one() {
             assert_eq!(
-                ProjectileKind::Arrow { critical: false }.spawn_data(7, 12),
+                ProjectileKind::Arrow(Arrow::shot(false)).spawn_data(7, 12),
                 8
             );
             assert_eq!(
-                ProjectileKind::Arrow { critical: false }.spawn_data(0, 12),
+                ProjectileKind::Arrow(Arrow::shot(false)).spawn_data(0, 12),
                 12
             );
         }
@@ -988,7 +1118,7 @@ mod tests {
             );
             assert!(!ProjectileKind::Firework { lifetime: 30 }.collides_with_blocks());
             for kind in [
-                ProjectileKind::Arrow { critical: false },
+                ProjectileKind::Arrow(Arrow::shot(false)),
                 ProjectileKind::Snowball,
                 ProjectileKind::EnderPearl,
                 fireball(true, (0.0, 0.0, 1.0)),
@@ -1014,7 +1144,7 @@ mod tests {
                 Some(37)
             );
             assert_eq!(
-                ProjectileKind::Arrow { critical: false }.expires_after(),
+                ProjectileKind::Arrow(Arrow::shot(false)).expires_after(),
                 None
             );
             assert_eq!(fireball(false, (0.0, 0.0, 1.0)).expires_after(), None);
@@ -1096,34 +1226,31 @@ mod tests {
 
         #[test]
         fn a_fully_drawn_arrow_carries_the_critical_flag() {
-            let crit = ProjectileKind::Arrow { critical: true };
+            let crit = ProjectileKind::Arrow(Arrow::shot(true));
             assert_eq!(
                 crit.spawn_metadata(),
-                Some((
-                    ProjectileKind::ARROW_FLAGS_INDEX,
-                    ProjectileKind::ARROW_CRITICAL_BIT
-                ))
+                Some((Arrow::FLAGS_INDEX, Arrow::CRITICAL_BIT))
             );
             assert!(crit.is_critical());
         }
 
         #[test]
         fn a_half_drawn_arrow_carries_nothing() {
-            let plain = ProjectileKind::Arrow { critical: false };
+            let plain = ProjectileKind::Arrow(Arrow::shot(false));
             assert_eq!(plain.spawn_metadata(), None);
             assert!(!plain.is_critical());
         }
 
         #[test]
         fn the_flag_sits_in_the_index_the_client_reads() {
-            assert_eq!(ProjectileKind::ARROW_FLAGS_INDEX, 16);
-            assert_eq!(ProjectileKind::ARROW_CRITICAL_BIT, 1);
+            assert_eq!(Arrow::FLAGS_INDEX, 16);
+            assert_eq!(Arrow::CRITICAL_BIT, 1);
         }
 
         #[test]
         fn critical_changes_nothing_about_how_the_arrow_flies() {
-            let crit = ProjectileKind::Arrow { critical: true };
-            let plain = ProjectileKind::Arrow { critical: false };
+            let crit = ProjectileKind::Arrow(Arrow::shot(true));
+            let plain = ProjectileKind::Arrow(Arrow::shot(false));
             assert_eq!(crit.gravity(), plain.gravity());
             assert_eq!(crit.entity_id(), plain.entity_id());
             assert_eq!(crit.sync_ticks(), plain.sync_ticks());
@@ -1189,7 +1316,7 @@ mod tests {
                 ProjectileKind::EnderPearl,
                 ProjectileKind::SplashPotion(16389),
                 ProjectileKind::Firework { lifetime: 30 },
-                ProjectileKind::FishingHook,
+                ProjectileKind::FishingHook(Hook::default()),
             ] {
                 assert!(!kind.is_critical(), "{kind:?}");
                 assert_eq!(kind.spawn_metadata(), None, "{kind:?}");
@@ -1205,7 +1332,7 @@ mod arrow_stuck_tests {
     #[test]
     fn every_thrown_thing_notices_players() {
         for kind in [
-            ProjectileKind::Arrow { critical: false },
+            ProjectileKind::Arrow(Arrow::shot(false)),
             ProjectileKind::Snowball,
             ProjectileKind::Egg,
             ProjectileKind::EnderPearl,
@@ -1227,7 +1354,7 @@ mod arrow_stuck_tests {
                 target: (0.0, 0.0, 0.0),
             },
             ProjectileKind::Firework { lifetime: 30 },
-            ProjectileKind::FishingHook,
+            ProjectileKind::FishingHook(Hook::default()),
         ] {
             assert!(!kind.collides_with_entities(), "{kind:?} should not");
         }
@@ -1315,7 +1442,7 @@ mod power_tests {
 
     #[test]
     fn no_power_leaves_the_rating_alone() {
-        assert_eq!(power_damage_rating(0), ProjectileKind::ARROW_BASE_DAMAGE);
+        assert_eq!(power_damage_rating(0), Arrow::BASE_DAMAGE);
     }
 
     #[test]
@@ -1351,7 +1478,7 @@ mod power_tests {
         for speed in [0.1, 0.5, 1.0, 2.0, 3.0] {
             assert_eq!(
                 arrow_base_damage(speed),
-                arrow_damage(speed, ProjectileKind::ARROW_BASE_DAMAGE),
+                arrow_damage(speed, Arrow::BASE_DAMAGE),
                 "speed {speed}"
             );
         }

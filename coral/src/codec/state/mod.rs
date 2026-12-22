@@ -24,6 +24,7 @@ use coral_server::{
     enchantment::{self, effect::worn_epf, level_of},
     entity_tracker::{EntityTracker, TrackedEntity},
     experience::xp_to_level,
+    fishing::{catch_experience, catch_pool, catch_stack, pool_for, total_weight, weighted_pick},
     items::{Item, ItemRegistry},
     player::{
         Player,
@@ -60,6 +61,8 @@ use crate::codec::{
 pub mod play;
 pub mod preplay;
 pub mod throttle;
+
+pub const ENDER_CHEST_SLOTS: usize = 27;
 
 pub struct PlayerState {
     pub uuid: Uuid,
@@ -111,6 +114,8 @@ pub struct PlayerState {
     pub window_id_counter: u8,
     pub cursor_item: Option<ItemStack>,
     pub open_slots: OpenSlots,
+    pub open_window_block: u8,
+    pub ender_items: Vec<Option<ItemStack>>,
     pub drag: Option<crate::codec::state::play::drag::Drag>,
     pub editing_sign: Option<(i32, i32, i32)>,
     pub last_message_from: Option<String>,
@@ -124,6 +129,7 @@ pub struct PlayerState {
     pub arrow_hit_timer: i32,
     pub watcher: DataWatcher,
     pub in_lava: bool,
+    pub pending_catch: Option<(f64, f64, f64, ItemStack, i32)>,
 }
 impl PlayerState {
     pub fn has_chunk_at(&self, x: i32, z: i32) -> bool {
@@ -185,6 +191,8 @@ impl PlayerState {
             window_id_counter: 1,
             cursor_item: None,
             open_slots: OpenSlots::default(),
+            open_window_block: 0,
+            ender_items: vec![None; ENDER_CHEST_SLOTS],
             drag: None,
             editing_sign: None,
             last_message_from: None,
@@ -198,6 +206,7 @@ impl PlayerState {
             arrow_hit_timer: 0,
             watcher: DataWatcher::new(),
             in_lava: false,
+            pending_catch: None,
         }
     }
 
@@ -385,11 +394,34 @@ impl PlayerState {
         let Some(hook_eid) = self.fishing_hook_eid.take() else {
             return false;
         };
-        projectiles
-            .write()
-            .await
-            .retain(|p| p.entity_id != hook_eid);
+        let caught = {
+            let mut held = projectiles.write().await;
+            let catch = held
+                .iter()
+                .find(|p| p.entity_id == hook_eid)
+                .filter(|p| p.hook().is_some_and(|hook| hook.catchable_ticks > 0))
+                .map(|p| {
+                    let hook = p.hook().expect("filtered to hooks above");
+                    (p.x, p.y, p.z, hook.luck_of_the_sea, hook.lure)
+                });
+            held.retain(|p| p.entity_id != hook_eid);
+            catch
+        };
         despawn_tx.send(vec![hook_eid]).ok();
+        if let Some((hx, hy, hz, luck, lure)) = caught {
+            let pool = catch_pool(rand::rng().random(), luck, lure);
+            let table = pool_for(pool);
+            let roll = rand::rng().random_range(0..total_weight(table));
+            if let Some((item_id, metadata, _)) = weighted_pick(table, roll) {
+                self.pending_catch = Some((
+                    hx,
+                    hy,
+                    hz,
+                    catch_stack(item_id, metadata),
+                    catch_experience(rand::rng().random_range(0..6)),
+                ))
+            }
+        }
         true
     }
 
@@ -828,18 +860,13 @@ pub async fn make_player_join(
     }
 
     if let Some(d) = &saved {
-        for (packet_slot, item_id, count, metadata) in &d.inventory {
+        for (packet_slot, stack) in &d.inventory {
             if let Some(idx) = Inventory::packet_to_internal(*packet_slot) {
-                state.inventory.slots[idx] = Some(ItemStack {
-                    item_id: *item_id,
-                    count: *count,
-                    metadata: *metadata,
-                    durability: 0,
-                    nbt: None,
-                });
+                state.inventory.slots[idx] = Some(stack.clone());
             }
         }
 
+        state.ender_items = d.ender_items.clone();
         state.held_slot = d.held_slot;
         state.is_flying = d.is_flying;
         state.fire_ticks = d.fire_ticks;

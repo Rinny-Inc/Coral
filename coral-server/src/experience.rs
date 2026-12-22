@@ -51,6 +51,18 @@ pub fn xp_to_level(total_xp: i32) -> (i32, f32) {
         level += 1;
     }
 }
+
+pub fn xp_at_level(level: i32) -> i32 {
+    (0..level.max(0)).map(xp_needed_for_level).sum()
+}
+
+pub fn spend_levels(total_xp: i32, levels: i32) -> (i32, i32, f32) {
+    let (level, _) = xp_to_level(total_xp);
+    let new_level = (level - levels).max(0);
+    let new_total = xp_at_level(new_level);
+    (new_total, new_level, 0.0)
+}
+
 pub fn xp_needed_for_level(level: i32) -> i32 {
     if level >= 30 {
         return 9 * level - 158;
@@ -191,5 +203,40 @@ mod level_tests {
             );
             last = level;
         }
+    }
+}
+
+#[cfg(test)]
+mod spend_tests {
+    use super::*;
+
+    #[test]
+    fn the_bottom_of_a_level_is_the_sum_of_the_levels_below_it() {
+        assert_eq!(xp_at_level(0), 0);
+        assert_eq!(xp_at_level(1), 7, "the first level costs seven");
+        assert_eq!(xp_at_level(2), 7 + 9);
+    }
+
+    #[test]
+    fn spending_levels_leaves_no_progress_behind() {
+        let part_way = xp_at_level(30) + 5;
+        let (total, level, progress) = spend_levels(part_way, 3);
+
+        assert_eq!(level, 27);
+        assert_eq!(total, xp_at_level(27));
+        assert_eq!(progress, 0.0, "the five spare points are gone");
+    }
+
+    #[test]
+    fn spending_more_than_is_held_stops_at_nothing() {
+        let (total, level, _) = spend_levels(xp_at_level(2), 10);
+        assert_eq!(level, 0);
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn spending_nothing_changes_only_the_spare_progress() {
+        let (_, level, _) = spend_levels(xp_at_level(12) + 3, 0);
+        assert_eq!(level, 12);
     }
 }

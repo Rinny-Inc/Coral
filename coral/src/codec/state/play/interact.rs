@@ -14,6 +14,7 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     crafting::RecipeRegistry,
+    enchantment::{self, level_of},
     falling::TNT_FUSE_TICKS,
     items::ItemRegistry,
     player::{
@@ -21,8 +22,8 @@ use coral_server::{
         registry::{PlayerRegistry, next_entity_id},
     },
     projectile::{
-        Projectile, ProjectileKind, firework_flight_stages, firework_lifetime, launch_velocity,
-        throw_origin, throw_velocity,
+        Hook, Projectile, ProjectileKind, firework_flight_stages, firework_lifetime,
+        launch_velocity, throw_origin, throw_velocity,
     },
     tile_entities::TileEntityStore,
 };
@@ -47,8 +48,8 @@ use crate::{
     codec::{
         Codec, PlayerState, send_packet,
         state::play::windows::{
-            crafting::open_crafting_window, enchanting::open_enchanting_window,
-            open_tile_entity_window,
+            anvil::open_anvil_window, crafting::open_crafting_window,
+            enchanting::open_enchanting_window, open_tile_entity_window,
         },
     },
     fluid_sim::{FluidQueue, queue_fluid_update},
@@ -109,7 +110,7 @@ async fn spawn_projectile(
     let proj = Projectile {
         entity_id: eid,
         owner_entity_id: state.entity_id,
-        kind,
+        kind: kind.clone(),
         x,
         y,
         z,
@@ -117,11 +118,6 @@ async fn spawn_projectile(
         vy,
         vz,
         ticks_alive: 0,
-        ticks_in_ground: None,
-        free_shot: false,
-        damage_rating: 0.0,
-        knockback_strength: 0,
-        burn_ticks: 0,
     };
     projectiles.write().await.push(proj.clone());
     channels
@@ -193,10 +189,17 @@ pub async fn try_with_item(
                 let hook_eid = next_entity_id();
 
                 let (eye_x, eye_y, eye_z) = p.get_head_position();
+
+                let rod = state.inventory.slots[state.held_slot as usize].as_ref();
+                let lure = rod.map(|r| level_of(r, enchantment::LURE)).unwrap_or(0);
+                let luck_of_the_sea = rod
+                    .map(|r| level_of(r, enchantment::LUCK_OF_THE_SEA))
+                    .unwrap_or(0);
+
                 let proj = Projectile {
                     entity_id: hook_eid,
                     owner_entity_id: state.entity_id,
-                    kind: ProjectileKind::FishingHook,
+                    kind: ProjectileKind::FishingHook(Hook::cast(lure, luck_of_the_sea)),
                     x: eye_x,
                     y: eye_y,
                     z: eye_z,
@@ -204,11 +207,6 @@ pub async fn try_with_item(
                     vy,
                     vz,
                     ticks_alive: 0,
-                    ticks_in_ground: None,
-                    free_shot: false,
-                    damage_rating: 0.0,
-                    knockback_strength: 0,
-                    burn_ticks: 0,
                 };
                 projectiles.write().await.push(proj.clone());
                 channels
@@ -216,7 +214,7 @@ pub async fn try_with_item(
                     .send((
                         hook_eid,
                         state.entity_id,
-                        ProjectileKind::FishingHook,
+                        proj.kind.clone(),
                         proj.x,
                         proj.y,
                         proj.z,
@@ -293,8 +291,35 @@ pub async fn try_with_item_on_block(
                 return false;
             };
             if world.get(bx, by as u8, bz).await.id != blocks::TNT {
-                // TODO: place fire and remove durability to the flint and steel
-                return false;
+                let Some(face) = place.face else {
+                    return false;
+                };
+                let (fx, fy, fz) = face.to_placement(bx, by, bz);
+                if !(0..=255).contains(&fy) {
+                    return false;
+                }
+                if !world.get(fx, fy as u8, fz).await.is_air() {
+                    return false;
+                }
+                if fy == 0 || world.get(fx, (fy - 1) as u8, fz).await.is_air() {
+                    return false;
+                }
+                world
+                    .set(fx, fy as u8, fz, Block::new(blocks::FIRE, 0))
+                    .await;
+                channels
+                    .sound_tx
+                    .send((
+                        "fire.ignite",
+                        fx as f64 + 0.5,
+                        fy as f64 + 0.5,
+                        fz as f64 + 0.5,
+                        1.0,
+                        63,
+                    ))
+                    .ok();
+                state.damage_item(1, item_registry);
+                return true;
             }
             world.set(bx, by as u8, bz, Block::air()).await;
             channels
@@ -716,7 +741,7 @@ pub async fn try_with_block(
     }
 
     match clicked.id {
-        blocks::FURNACE | blocks::LIT_FURNACE => {
+        blocks::BREWING_STAND | blocks::FURNACE | blocks::LIT_FURNACE => {
             return open_tile_entity_window(
                 framed,
                 state,
@@ -804,7 +829,13 @@ pub async fn try_with_block(
             }
             false
         }
-        blocks::CHEST | blocks::TRAPPED_CHEST => {
+        blocks::ANVIL => {
+            if !(state.is_sneaking && place.held_item_id > 0) {
+                return open_anvil_window(framed, state, item_registry).await;
+            }
+            false
+        }
+        blocks::CHEST | blocks::TRAPPED_CHEST | blocks::ENDER_CHEST => {
             if !(state.is_sneaking && place.held_item_id > 0) {
                 return open_tile_entity_window(
                     framed,

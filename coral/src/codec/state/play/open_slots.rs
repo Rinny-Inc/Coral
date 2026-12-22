@@ -1,12 +1,16 @@
 use coral_protocol::packets::play::inventory::ItemStack;
 use coral_server::crafting::CraftingGrid;
 
-use crate::codec::state::{PlayerState, play::windows::enchanting::EnchantingTable};
+use crate::codec::state::{
+    PlayerState,
+    play::windows::{anvil::Anvil, enchanting::EnchantingTable},
+};
 
 /// The slots the open window own
 pub enum OpenSlots {
     Crafting(CraftingGrid),
     Enchanting(EnchantingTable),
+    Anvil(Anvil),
 }
 impl Default for OpenSlots {
     fn default() -> Self {
@@ -18,6 +22,10 @@ impl OpenSlots {
         let taken = match self {
             OpenSlots::Crafting(grid) => grid.drain_cells(),
             OpenSlots::Enchanting(table) => [table.item.take(), table.lapis.take()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            OpenSlots::Anvil(anvil) => [anvil.left.take(), anvil.right.take()]
                 .into_iter()
                 .flatten()
                 .collect(),
@@ -48,6 +56,19 @@ impl OpenSlots {
     pub fn enchanting_mut(&mut self) -> Option<&mut EnchantingTable> {
         match self {
             OpenSlots::Enchanting(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    pub fn anvil(&self) -> Option<&Anvil> {
+        match self {
+            OpenSlots::Anvil(anvil) => Some(anvil),
+            _ => None,
+        }
+    }
+    pub fn anvil_mut(&mut self) -> Option<&mut Anvil> {
+        match self {
+            OpenSlots::Anvil(anvil) => Some(anvil),
             _ => None,
         }
     }

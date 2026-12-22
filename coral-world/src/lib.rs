@@ -10,4 +10,5 @@ pub mod time;
 pub mod weather;
 pub mod world;
 pub use coral_types::nbt;
+pub mod item_nbt;
 pub mod random_tick;

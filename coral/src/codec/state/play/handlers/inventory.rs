@@ -13,8 +13,9 @@ use crate::codec::{
         handlers::Flow,
         inventory_click, spawn_dropped_item,
         windows::{
+            anvil,
             crafting::{CraftClick, CraftDeps, handle_crafting_click},
-            enchanting::{self, remap_inventory_click, send_window_items},
+            enchanting::{self},
             handle_tile_entity_click,
         },
     },
@@ -79,12 +80,16 @@ pub(in crate::codec::state::play) async fn click_window(
     if handle_tile_entity_click(framed, state, &click, ctx.tile_entities).await {
         return Flow::Continue;
     }
-
     if enchanting::handle_click(framed, state, ctx.world, &click).await {
         return Flow::Continue;
     }
+    if anvil::handle_click(framed, state, ctx.item_registry, &click).await {
+        return Flow::Continue;
+    }
 
-    let click = remap_inventory_click(state, click);
+    // TODO: THIS IS UGLY ASF
+    let click = enchanting::remap_inventory_click(state, click);
+    let click = anvil::remap_inventory_click(state, click);
 
     let deps = CraftDeps {
         recipes: ctx.recipes,
@@ -144,7 +149,10 @@ pub(in crate::codec::state::play) async fn click_window(
         inventory_click::ClickOutcome::Applied => {}
         inventory_click::ClickOutcome::Resync => match state.open_window {
             Some(WindowType::Enchanting { .. }) => {
-                send_window_items(framed, state).await;
+                enchanting::send_window_items(framed, state).await;
+            }
+            Some(WindowType::Anvil { .. }) => {
+                anvil::send_window_items(framed, state).await;
             }
             _ => state.send_full_inventory(framed).await,
         },

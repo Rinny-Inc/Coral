@@ -133,6 +133,7 @@ pub fn block_drop(block_id: u8, metadata: u8) -> Option<(i16, u8, i16)> {
         blocks::PACKED_ICE => None,
         blocks::RED_SANDSTONE => Some((items::RED_SANDSTONE, 1, meta)),
         blocks::RED_SANDSTONE_STAIRS => Some((items::RED_SANDSTONE, 1, 0)), // red sandstone stairs -> red sandstone
+        blocks::ENDER_CHEST => Some((items::OBSIDIAN, 8, 0)),
         _ => Some((block_id as i16, 1, meta)), // default: drop self with metadata
     }
 }
@@ -249,6 +250,18 @@ mod tests {
         let mut found: Vec<i32> = items.candidates_near(x, z, radius).map(|i| i.0).collect();
         found.sort_unstable();
         found
+    }
+
+    #[test]
+    fn an_ender_chest_breaks_into_obsidian() {
+        assert_eq!(
+            block_drop(blocks::ENDER_CHEST, 0),
+            Some((items::OBSIDIAN, 8, 0))
+        );
+        assert_eq!(
+            silk_touch_drop(blocks::ENDER_CHEST, 0),
+            Some((items::ENDER_CHEST, 1, 0))
+        );
     }
 
     #[test]

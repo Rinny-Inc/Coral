@@ -11,8 +11,11 @@ pub fn chunk_of(pos: TilePos) -> (i32, i32) {
 #[derive(Debug, Default)]
 pub struct TileEntityStore {
     by_chunk: HashMap<(i32, i32), HashMap<TilePos, TileEntity>>,
+    // TODO: Would it be better to put every TilePos in a single Set?
     /// Position of `TileEntity::Furnace` entries for the furnace tick
     furnaces: HashSet<TilePos>,
+    /// Position of `TileEntity::Brewing` entries for the brewing tick
+    brewing_stands: HashSet<TilePos>,
     dirty: HashSet<(i32, i32)>,
     len: usize,
 }
@@ -54,6 +57,11 @@ impl TileEntityStore {
         } else {
             self.furnaces.remove(&pos);
         }
+        if matches!(tile, TileEntity::Brewing { .. }) {
+            self.brewing_stands.insert(pos);
+        } else {
+            self.brewing_stands.remove(&pos);
+        }
 
         let previous = self
             .by_chunk
@@ -76,6 +84,7 @@ impl TileEntityStore {
         if removed.is_some() {
             self.len -= 1;
             self.furnaces.remove(pos);
+            self.brewing_stands.remove(pos);
             if chunk.is_empty() {
                 self.by_chunk.remove(&chunk_key);
             }
@@ -90,6 +99,7 @@ impl TileEntityStore {
         };
         for pos in tiles.keys() {
             self.furnaces.remove(pos);
+            self.brewing_stands.remove(pos);
         }
         self.len -= tiles.len();
         tiles.len()
@@ -127,6 +137,9 @@ impl TileEntityStore {
 
     pub fn furnace_positions(&self) -> impl Iterator<Item = TilePos> {
         self.furnaces.iter().copied()
+    }
+    pub fn brewing_positions(&self) -> impl Iterator<Item = TilePos> {
+        self.brewing_stands.iter().copied()
     }
 
     pub fn furnace_count(&self) -> usize {

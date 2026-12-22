@@ -535,6 +535,15 @@ pub enum TileEntity {
         items: Vec<Option<ItemStack>>,
         viewers: u8,
     },
+    Brewing {
+        bottles: [Option<ItemStack>; 3],
+        ingredient: Option<ItemStack>,
+        brew_ticks: i16,
+        viewers: u8,
+    },
+    EnderChest {
+        viewers: u8,
+    },
     Furnace {
         input: Option<ItemStack>,
         fuel: Option<ItemStack>,

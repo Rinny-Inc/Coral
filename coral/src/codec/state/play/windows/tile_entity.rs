@@ -2,11 +2,18 @@ use coral_protocol::packets::play::{
     entity::TileEntity,
     inventory::{ClickWindow, ItemStack, Slot, WindowType},
 };
-use coral_server::smelting::fuel_burn_ticks;
+use coral_server::{brewing::is_ingredient, smelting::fuel_burn_ticks};
+use coral_types::ids::items;
 
 use crate::codec::{
     PlayerState,
-    state::play::drag::{DragPhase, drag_paint, plan_drag},
+    state::{
+        ENDER_CHEST_SLOTS,
+        play::{
+            drag::{DragPhase, drag_paint, plan_drag},
+            windows::slots,
+        },
+    },
 };
 
 const MAX_DRAG_STACK: u8 = 64;
@@ -21,7 +28,7 @@ pub struct WindowOpenData {
 pub trait TileEntityWindow {
     fn has_window(&self) -> bool;
 
-    async fn open(&mut self) -> Option<WindowOpenData>;
+    async fn open(&mut self, state: &PlayerState) -> Option<WindowOpenData>;
 
     async fn click(&mut self, state: &mut PlayerState, click: &ClickWindow) -> Option<Vec<Slot>>;
 
@@ -30,10 +37,16 @@ pub trait TileEntityWindow {
 
 impl TileEntityWindow for TileEntity {
     fn has_window(&self) -> bool {
-        matches!(self, TileEntity::Chest { .. } | TileEntity::Furnace { .. })
+        matches!(
+            self,
+            TileEntity::Chest { .. }
+                | TileEntity::EnderChest { .. }
+                | TileEntity::Furnace { .. }
+                | TileEntity::Brewing { .. }
+        )
     }
 
-    async fn open(&mut self) -> Option<WindowOpenData> {
+    async fn open(&mut self, state: &PlayerState) -> Option<WindowOpenData> {
         match self {
             TileEntity::Chest { items, viewers } => {
                 *viewers += 1;
@@ -50,6 +63,35 @@ impl TileEntityWindow for TileEntity {
                     window_type_ctor: |window_id, pos| WindowType::Chest { window_id, pos },
                     slot_count: 27,
                     title: "Chest",
+                    container_slots,
+                })
+            }
+            TileEntity::EnderChest { viewers } => {
+                *viewers += 1;
+                Some(WindowOpenData {
+                    window_type_ctor: |window_id, pos| WindowType::Chest { window_id, pos },
+                    slot_count: ENDER_CHEST_SLOTS as u8,
+                    title: "Ender Chest",
+                    container_slots: state.ender_items.iter().map(slot_tuple).collect(),
+                })
+            }
+            TileEntity::Brewing {
+                bottles,
+                ingredient,
+                viewers,
+                ..
+            } => {
+                *viewers += 1;
+                let container_slots = bottles
+                    .iter()
+                    .chain(std::iter::once(&*ingredient))
+                    .map(slot_tuple)
+                    .collect();
+
+                Some(WindowOpenData {
+                    window_type_ctor: |window_id, pos| WindowType::Brewing { window_id, pos },
+                    slot_count: 4,
+                    title: "Brewing Stand",
                     container_slots,
                 })
             }
@@ -75,99 +117,88 @@ impl TileEntityWindow for TileEntity {
 
     async fn click(&mut self, state: &mut PlayerState, click: &ClickWindow) -> Option<Vec<Slot>> {
         match self {
-            super::TileEntity::Chest { items, .. } => {
-                let resolve = chest_slot;
-
-                match click.mode {
-                    5 => {
-                        match drag_paint(
-                            click.slot,
-                            click.button,
-                            &state.cursor_item,
-                            &mut state.drag,
-                            |slot| resolve(slot).is_some(),
-                        ) {
-                            DragPhase::Rejected | DragPhase::Painting => {}
-                            DragPhase::Finished(active) => {
-                                let held = state.cursor_item.clone()?;
-                                let read = |slot: i16| {
-                                    resolve(slot).map(|(is_chest, idx)| {
-                                        if is_chest {
-                                            items[idx].clone()
-                                        } else {
-                                            state.inventory.slots[idx].clone()
-                                        }
-                                    })
-                                };
-                                let painted: Vec<(i16, Option<ItemStack>)> = active
-                                    .painted
-                                    .iter()
-                                    .filter_map(|slot| read(*slot).map(|c| (*slot, c)))
-                                    .collect();
-                                let plan = plan_drag(active.kind, &painted, &held, MAX_DRAG_STACK);
-                                for (slot, count) in plan.placements {
-                                    let Some((is_chest, idx)) = resolve(slot) else {
-                                        continue;
-                                    };
-                                    let stack = ItemStack {
-                                        count,
-                                        ..held.clone()
-                                    };
-                                    if is_chest {
-                                        items[idx] = Some(stack);
-                                    } else {
-                                        state.inventory.slots[idx] = Some(stack);
-                                    }
-                                }
-                                state.cursor_item = plan.cursor_left;
-                            }
-                        }
-                    }
-                    0 => {
-                        let (is_chest, idx) = resolve(click.slot)?;
-                        let slot_item = if is_chest {
-                            items[idx].take()
-                        } else {
-                            state.inventory.slots[idx].take()
-                        };
-                        let cursor = state.cursor_item.take();
-                        if is_chest {
-                            items[idx] = cursor;
-                        } else {
-                            state.inventory.slots[idx] = cursor;
-                        }
-                        state.cursor_item = slot_item;
-                    }
-                    1 => {
-                        let (is_chest, idx) = resolve(click.slot)?;
-                        let moving = if is_chest {
-                            items[idx].take()
-                        } else {
-                            state.inventory.slots[idx].take()
-                        };
-                        if let Some(stack) = moving {
-                            if is_chest {
-                                let leftover = insert_into_inventory(&mut state.inventory, stack);
-                                items[idx] = leftover;
-                            } else {
-                                let leftover = insert_into_chest(items, stack);
-                                state.inventory.slots[idx] = leftover;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-
-                Some(
-                    items
+            super::TileEntity::Chest { items, .. } => chest_click(items, state, click).await,
+            TileEntity::EnderChest { .. } => {
+                let mut items = std::mem::take(&mut state.ender_items);
+                let slots = chest_click(&mut items, state, click).await;
+                state.ender_items = items;
+                slots
+            }
+            TileEntity::Brewing {
+                bottles,
+                ingredient,
+                ..
+            } => {
+                let (region, idx) = brewing_slot(click.slot)?;
+                let view = |bottles: &[Option<ItemStack>; 3], ingredient: &Option<ItemStack>| {
+                    bottles
                         .iter()
-                        .take(27)
-                        .map(|item| match item {
-                            Some(s) => Slot::from(s),
-                            None => Slot::EMPTY,
-                        })
-                        .collect(),
-                )
+                        .chain(std::iter::once(ingredient))
+                        .map(slot_tuple)
+                        .collect::<Vec<Slot>>()
+                };
+
+                if click.mode == 0 {
+                    let taken = if region == 0 {
+                        match idx {
+                            0..=2 => bottles[idx].take(),
+                            _ => ingredient.take(),
+                        }
+                    } else {
+                        state.inventory.slots[idx].take()
+                    };
+                    let cursor = state.cursor_item.take();
+                    if region == 0 {
+                        match idx {
+                            0..=2 if cursor.as_ref().is_none_or(|c| is_bottle(c.item_id)) => {
+                                bottles[idx] = cursor
+                            }
+                            3 => *ingredient = cursor,
+                            _ => {
+                                state.cursor_item = cursor;
+                                if idx < 3 {
+                                    bottles[idx] = taken;
+                                } else {
+                                    *ingredient = taken;
+                                }
+                                return Some(view(bottles, ingredient));
+                            }
+                        }
+                    } else {
+                        state.inventory.slots[idx] = cursor;
+                    }
+                    state.cursor_item = taken;
+                } else if click.mode == 1 {
+                    let moving = if region == 0 {
+                        match idx {
+                            0..=2 => bottles[idx].take(),
+                            _ => ingredient.take(),
+                        }
+                    } else {
+                        state.inventory.slots[idx].take()
+                    };
+                    if let Some(stack) = moving {
+                        if region == 0 {
+                            let leftover = insert_into_inventory(&mut state.inventory, stack);
+                            if idx < 3 {
+                                bottles[idx] = leftover;
+                            } else {
+                                *ingredient = leftover;
+                            }
+                        } else if is_bottle(stack.item_id)
+                            && let Some(free) = bottles.iter().position(Option::is_none)
+                        {
+                            bottles[free] = Some(stack);
+                        } else if is_ingredient(stack.item_id, stack.metadata)
+                            && ingredient.is_none()
+                        {
+                            *ingredient = Some(stack);
+                        } else {
+                            state.inventory.slots[idx] = Some(stack);
+                        }
+                    }
+                }
+                Some(view(bottles, ingredient))
             }
             TileEntity::Furnace {
                 input,
@@ -301,17 +332,115 @@ impl TileEntityWindow for TileEntity {
 
     async fn close(&mut self) -> u8 {
         match self {
-            TileEntity::Chest { viewers, .. } => {
-                *viewers = viewers.saturating_sub(1);
-                *viewers
-            }
-            TileEntity::Furnace { viewers, .. } => {
+            TileEntity::Chest { viewers, .. }
+            | TileEntity::EnderChest { viewers }
+            | TileEntity::Brewing { viewers, .. }
+            | TileEntity::Furnace { viewers, .. } => {
                 *viewers = viewers.saturating_sub(1);
                 *viewers
             }
             _ => 0,
         }
     }
+}
+
+async fn chest_click(
+    items: &mut [Option<ItemStack>],
+    state: &mut PlayerState,
+    click: &ClickWindow,
+) -> Option<Vec<Slot>> {
+    let resolve = chest_slot;
+
+    match click.mode {
+        5 => {
+            match drag_paint(
+                click.slot,
+                click.button,
+                &state.cursor_item,
+                &mut state.drag,
+                |slot| resolve(slot).is_some(),
+            ) {
+                DragPhase::Rejected | DragPhase::Painting => {}
+                DragPhase::Finished(active) => {
+                    let held = state.cursor_item.clone()?;
+                    let read = |slot: i16| {
+                        resolve(slot).map(|(is_chest, idx)| {
+                            if is_chest {
+                                items[idx].clone()
+                            } else {
+                                state.inventory.slots[idx].clone()
+                            }
+                        })
+                    };
+                    let painted: Vec<(i16, Option<ItemStack>)> = active
+                        .painted
+                        .iter()
+                        .filter_map(|slot| read(*slot).map(|c| (*slot, c)))
+                        .collect();
+                    let plan = plan_drag(active.kind, &painted, &held, MAX_DRAG_STACK);
+                    for (slot, count) in plan.placements {
+                        let Some((is_chest, idx)) = resolve(slot) else {
+                            continue;
+                        };
+                        let stack = ItemStack {
+                            count,
+                            ..held.clone()
+                        };
+                        if is_chest {
+                            items[idx] = Some(stack);
+                        } else {
+                            state.inventory.slots[idx] = Some(stack);
+                        }
+                    }
+                    state.cursor_item = plan.cursor_left;
+                }
+            }
+        }
+        0 => {
+            let (is_chest, idx) = resolve(click.slot)?;
+            let slot_item = if is_chest {
+                items[idx].take()
+            } else {
+                state.inventory.slots[idx].take()
+            };
+            let cursor = state.cursor_item.take();
+            if is_chest {
+                items[idx] = cursor;
+            } else {
+                state.inventory.slots[idx] = cursor;
+            }
+            state.cursor_item = slot_item;
+        }
+        1 => {
+            let (is_chest, idx) = resolve(click.slot)?;
+            let moving = if is_chest {
+                items[idx].take()
+            } else {
+                state.inventory.slots[idx].take()
+            };
+            if let Some(stack) = moving {
+                if is_chest {
+                    let leftover = insert_into_inventory(&mut state.inventory, stack);
+                    items[idx] = leftover;
+                } else {
+                    let leftover = insert_into_chest(items, stack);
+                    state.inventory.slots[idx] = leftover;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Some(
+        items
+            .iter()
+            .take(27)
+            .map(|item| match item {
+                Some(s) => Slot::from(s),
+                None => Slot::EMPTY,
+            })
+            .collect(),
+    )
 }
 
 pub fn slot_tuple(item: &Option<ItemStack>) -> Slot {
@@ -395,23 +524,29 @@ fn take_from_output(
 }
 
 fn chest_slot(slot: i16) -> Option<(bool, usize)> {
-    match slot {
-        0..=26 => Some((true, slot as usize)),
-        27..=53 => Some((false, (slot - 27 + 9) as usize)),
-        54..=62 => Some((false, (slot - 54) as usize)),
-        _ => None,
+    if slots::is_container_slot(27, slot) {
+        return Some((true, slot as usize));
     }
+    slots::inventory_index(27, slot).map(|index| (false, index))
+}
+
+fn is_bottle(item_id: i16) -> bool {
+    item_id == items::POTION || item_id == items::GLASS_BOTTLE
+}
+
+fn container_or_bag(container_slots: i16, slot: i16) -> Option<(u8, usize)> {
+    if slots::is_container_slot(container_slots, slot) {
+        return Some((0, slot as usize));
+    }
+    slots::inventory_index(container_slots, slot).map(|index| (1, index))
+}
+
+fn brewing_slot(slot: i16) -> Option<(u8, usize)> {
+    container_or_bag(4, slot)
 }
 
 fn furnace_slot(slot: i16) -> Option<(u8, usize)> {
-    match slot {
-        0 => Some((0, 0)),
-        1 => Some((0, 1)),
-        2 => Some((0, 2)),
-        3..=29 => Some((1, (slot - 3 + 9) as usize)),
-        30..=38 => Some((1, (slot - 30) as usize)),
-        _ => None,
-    }
+    container_or_bag(3, slot)
 }
 
 #[cfg(test)]

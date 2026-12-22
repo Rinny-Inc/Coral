@@ -14,10 +14,7 @@ use coral_server::{
     entity_tracker::EntityTracker,
     items::{ItemRegistry, drops::DroppedItems},
     player::{Player, registry::PlayerRegistry},
-    projectile::{
-        ARROW_COUNT_INDEX, ArrowCollect, Projectile, ProjectileKind, arrow_collect,
-        arrow_stuck_timer,
-    },
+    projectile::{ARROW_COUNT_INDEX, ArrowCollect, Projectile, arrow_collect, arrow_stuck_timer},
 };
 use coral_types::{GameMode, ext::TicksExt, ids::items};
 use coral_world::{playerdata::MAX_AIR_TICKS, world::World};
@@ -296,10 +293,10 @@ async fn tick_arrow_pickup(
     {
         let mut list = projectiles.write().await;
         list.retain(|proj| {
-            if !matches!(proj.kind, ProjectileKind::Arrow { .. }) {
+            let Some(arrow) = proj.arrow() else {
                 return true;
-            }
-            match arrow_collect(proj.ticks_in_ground, proj.free_shot, in_creative) {
+            };
+            match arrow_collect(arrow.ticks_in_ground, arrow.free_shot, in_creative) {
                 ArrowCollect::Leave => return true,
                 ArrowCollect::Vanish => {
                     if !player_bb.intersects(

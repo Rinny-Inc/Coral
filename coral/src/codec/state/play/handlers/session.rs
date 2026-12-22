@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use coral_protocol::packets::play::{
     ClientSettings, PlayerAbilities, PluginMessage, ResourcePackResult, ResourcePackStatus,
     block::HeldItemChange,
@@ -6,6 +8,7 @@ use coral_protocol::packets::play::{
     inventory::Inventory,
     keepalive::KeepAlive,
 };
+use coral_server::items::ItemRegistry;
 use coral_types::ids::EMPTY_SLOT;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
@@ -16,7 +19,7 @@ use crate::codec::{
         drop_item_in_world,
         handlers::{Flow, PlayCtx},
         open_slots,
-        windows::close_tile_entity_window,
+        windows::{anvil, close_tile_entity_window},
     },
 };
 
@@ -237,13 +240,22 @@ pub(in crate::codec::state::play) async fn plugin_message(
     plugin: PluginMessage,
     framed: &mut Framed<TcpStream, Codec>,
     state: &mut PlayerState,
+    item_registry: &Arc<ItemRegistry>,
 ) -> Flow {
     if plugin.channel == "MC|Brand" {
-        if let Ok(brand) = String::from_utf8(plugin.data.clone()) {
+        if let Ok(brand) = String::from_utf8(plugin.data) {
             let brand = brand.trim_matches('\0').to_string();
             state.client_brand = Some(brand);
         }
         send_packet(framed, PluginMessage::brand("Coral")).await;
+        return Flow::Continue;
+    }
+    if plugin.channel == "MC|ItemName" {
+        // FIXME: it leaves a weird char at the start of the item name
+        let name = String::from_utf8_lossy(&plugin.data)
+            .trim_matches('\0')
+            .to_string();
+        anvil::set_name(framed, state, item_registry, &name).await;
     }
     Flow::Continue
 }

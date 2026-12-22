@@ -36,7 +36,7 @@ pub type TeleportRequest = (Uuid, f64, f64, f64);
 pub type KickRequest = (Uuid, String);
 pub type SignUpdate = (i32, i32, i32, [String; 4]);
 pub type EntityVelocityUpdate = (i32, f64, f64, f64);
-pub type ChestAnimation = (i32, i32, i32, u8);
+pub type ChestAnimation = (i32, i32, i32, u8, u8);
 pub type MobSpawnBroadcast = (i32, u8, f64, f64, f64, f32, f32, f32, f32);
 pub type MobMoveBroadcast = (i32, f64, f64, f64, f32, f32, f32, bool);
 pub type MobAttackBroadcast = (Uuid, f32, i32);
@@ -44,6 +44,7 @@ pub type SavedEffect = (u8, u8, i32);
 pub type EntityStatusBroadcast = (i32, u8);
 pub type MobDeath = (i32, f64, f64, f64, Vec<(i16, u8)>, i32);
 pub type WorldEffectEvent = (i32, i32, u8, i32, i32);
+pub type Fishable = (i16, i16, u32);
 
 pub const SPLASH_POTION_BIT: i16 = 0x4000;
 

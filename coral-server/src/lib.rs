@@ -1,5 +1,7 @@
+pub mod anvil;
 pub mod banlist;
 pub mod bounding_box;
+pub mod brewing;
 pub mod bungee;
 pub mod crafting;
 pub mod data_watcher;
@@ -10,6 +12,7 @@ pub mod entity_tracker;
 pub mod experience;
 pub mod explosion;
 pub mod falling;
+pub mod fishing;
 pub mod growth;
 pub mod items;
 pub mod mining;

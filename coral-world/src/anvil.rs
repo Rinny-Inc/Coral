@@ -5,6 +5,7 @@ use coral_protocol::packets::play::{entity::TileEntity, inventory::ItemStack};
 use crate::{
     blocks::Block,
     generator::WorldGenerator,
+    item_nbt::{read_items, write_items},
     nbt::{NbtReader, NbtTag},
 };
 
@@ -169,20 +170,14 @@ pub fn tile_entity_to_nbt(x: i32, y: i32, z: i32, tile: &TileEntity) -> Option<N
                 NbtTag::String(format!(r#"{{"text":"{}"}}"#, escape_json(&lines[3]))),
             ),
         ])),
+        TileEntity::EnderChest { .. } => Some(NbtTag::Compound(vec![
+            ("id".to_string(), NbtTag::String("EnderChest".to_string())),
+            ("x".to_string(), NbtTag::Int(x)),
+            ("y".to_string(), NbtTag::Int(y)),
+            ("z".to_string(), NbtTag::Int(z)),
+        ])),
         TileEntity::Chest { items, .. } => {
-            let item_list: Vec<NbtTag> = items
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, item)| {
-                    let s = item.as_ref()?;
-                    Some(NbtTag::Compound(vec![
-                        ("Slot".to_string(), NbtTag::Byte(slot as i8)),
-                        ("id".to_string(), NbtTag::Int(s.item_id as i32)),
-                        ("Count".to_string(), NbtTag::Byte(s.count as i8)),
-                        ("Damage".to_string(), NbtTag::Short(s.metadata)),
-                    ]))
-                })
-                .collect();
+            let item_list = write_items(items);
 
             Some(NbtTag::Compound(vec![
                 ("id".to_string(), NbtTag::String("Chest".to_string())),
@@ -190,6 +185,38 @@ pub fn tile_entity_to_nbt(x: i32, y: i32, z: i32, tile: &TileEntity) -> Option<N
                 ("y".to_string(), NbtTag::Int(y)),
                 ("z".to_string(), NbtTag::Int(z)),
                 ("Items".to_string(), NbtTag::List(10, item_list)),
+            ]))
+        }
+        TileEntity::Brewing {
+            bottles,
+            ingredient,
+            brew_ticks,
+            ..
+        } => {
+            let mut item_list = vec![];
+
+            for (idx, stack) in bottles
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i as i8, s))
+                .chain(std::iter::once((3i8, ingredient)))
+            {
+                if let Some(s) = stack {
+                    item_list.push(NbtTag::Compound(vec![
+                        ("Slot".to_string(), NbtTag::Byte(idx)),
+                        ("id".to_string(), NbtTag::Int(s.item_id as i32)),
+                        ("Count".to_string(), NbtTag::Byte(s.count as i8)),
+                        ("Damage".to_string(), NbtTag::Short(s.metadata)),
+                    ]));
+                }
+            }
+            Some(NbtTag::Compound(vec![
+                ("id".to_string(), NbtTag::String("Cauldron".to_string())),
+                ("x".to_string(), NbtTag::Int(x)),
+                ("y".to_string(), NbtTag::Int(y)),
+                ("z".to_string(), NbtTag::Int(z)),
+                ("Items".to_string(), NbtTag::List(10, item_list)),
+                ("BrewTime".to_string(), NbtTag::Short(*brew_ticks)),
             ]))
         }
         TileEntity::Furnace {
@@ -201,31 +228,7 @@ pub fn tile_entity_to_nbt(x: i32, y: i32, z: i32, tile: &TileEntity) -> Option<N
             cook_ticks,
             ..
         } => {
-            let mut item_list = vec![];
-            if let Some(s) = input {
-                item_list.push(NbtTag::Compound(vec![
-                    ("Slot".to_string(), NbtTag::Byte(0)),
-                    ("id".to_string(), NbtTag::Int(s.item_id as i32)),
-                    ("Count".to_string(), NbtTag::Byte(s.count as i8)),
-                    ("Damage".to_string(), NbtTag::Short(s.metadata)),
-                ]));
-            }
-            if let Some(s) = fuel {
-                item_list.push(NbtTag::Compound(vec![
-                    ("Slot".to_string(), NbtTag::Byte(1)),
-                    ("id".to_string(), NbtTag::Int(s.item_id as i32)),
-                    ("Count".to_string(), NbtTag::Byte(s.count as i8)),
-                    ("Damage".to_string(), NbtTag::Short(s.metadata)),
-                ]));
-            }
-            if let Some(s) = output {
-                item_list.push(NbtTag::Compound(vec![
-                    ("Slot".to_string(), NbtTag::Byte(2)),
-                    ("id".to_string(), NbtTag::Int(s.item_id as i32)),
-                    ("Count".to_string(), NbtTag::Byte(s.count as i8)),
-                    ("Damage".to_string(), NbtTag::Short(s.metadata)),
-                ]));
-            }
+            let item_list = write_items(&[input.clone(), fuel.clone(), output.clone()]);
             Some(NbtTag::Compound(vec![
                 ("id".to_string(), NbtTag::String("Furnace".to_string())),
                 ("x".to_string(), NbtTag::Int(x)),
@@ -318,31 +321,14 @@ pub fn parse_tile_entity(raw: &RawTileEntity) -> Option<TileEntity> {
                 ],
             })
         }
+        "EnderChest" => Some(TileEntity::EnderChest { viewers: 0 }),
         "Chest" => {
-            let mut items = vec![None; 27];
-            if let Some(list) = raw.compound.get("Items").and_then(|t| t.as_list()) {
-                for entry in list {
-                    let slot = entry.get("Slot").and_then(|t| t.as_i8()).unwrap_or(0) as usize;
-                    if slot < 27 {
-                        items[slot] = Some(ItemStack {
-                            item_id: entry.get("id").and_then(|t| t.as_i32()).unwrap_or(-1) as i16,
-                            count: entry.get("Count").and_then(|t| t.as_i8()).unwrap_or(0) as u8,
-                            metadata: entry
-                                .get("Damage")
-                                .and_then(|t| t.as_i16_val())
-                                .unwrap_or(0),
-                            durability: 0,
-                            nbt: None,
-                        });
-                    }
-                }
-            }
+            let items = read_items(raw.compound.get("Items").and_then(|t| t.as_list()), 27);
             Some(TileEntity::Chest { items, viewers: 0 })
         }
-        "Furnace" => {
-            let mut input = None;
-            let mut fuel = None;
-            let mut output = None;
+        "Cauldron" => {
+            let mut bottles: [Option<ItemStack>; 3] = [None, None, None];
+            let mut ingredient = None;
 
             if let Some(list) = raw.compound.get("Items").and_then(|t| t.as_list()) {
                 for entry in list {
@@ -358,14 +344,32 @@ pub fn parse_tile_entity(raw: &RawTileEntity) -> Option<TileEntity> {
                         nbt: None,
                     };
                     match slot {
-                        0 => input = Some(stack),
-                        1 => fuel = Some(stack),
-                        2 => output = Some(stack),
+                        0..=2 => bottles[slot as usize] = Some(stack),
+                        3 => ingredient = Some(stack),
                         _ => {}
                     }
                 }
             }
 
+            Some(TileEntity::Brewing {
+                bottles,
+                ingredient,
+                brew_ticks: raw
+                    .compound
+                    .get("BrewTime")
+                    .and_then(|t| t.as_i16_val())
+                    .unwrap_or(0),
+                viewers: 0,
+            })
+        }
+        "Furnace" => {
+            let mut items = read_items(raw.compound.get("Items").and_then(|t| t.as_list()), 3);
+            let mut drain = items.drain(..);
+            let (input, fuel, output) = (
+                drain.next().flatten(),
+                drain.next().flatten(),
+                drain.next().flatten(),
+            );
             let burn_ticks = raw
                 .compound
                 .get("BurnTime")

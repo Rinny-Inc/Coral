@@ -15,7 +15,7 @@ aes = "0.9.4"
 base64 = "0.23.1"
 bytes = "1.12.2"
 cfb8 = "0.9.1"
-cipher = "0.5.2"
+cipher = "0.5.3"
 flate2 = "1.1.11"
 futures = "0.3.34"
 num-bigint = "0.5.1"
@@ -28,7 +28,7 @@ sha1 = "0.11.0"
 sha2 = "0.11.3"
 tar = "0.4.47"
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
 toml = "1.2.3+spec-1.1.0"
@@ -38,3 +38,6 @@ sysinfo = "0.40.5"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 socket2 = "0.6.7"
+
+[workspace.lints.clippy]
+redundant_clone = "deny"

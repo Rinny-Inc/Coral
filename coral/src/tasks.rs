@@ -16,6 +16,7 @@ use coral_protocol::packets::play::{
 };
 use coral_server::{
     bounding_box::EntityBounds,
+    brewing::{brew_result, worth_brewing},
     effects::EffectKind,
     enchantment::effect::{
         self, Harm, THORNS_EXTRA_DURABILITY, apply_protection, thorns_damage, thorns_procs,
@@ -32,6 +33,7 @@ use coral_server::{
         can_fall_through, chained_fuse, should_start_falling, spawn_object_data, spawn_object_type,
         step as falling_step, tnt_launch_velocity,
     },
+    fishing::{MAX_BITE_TICKS, MIN_BITE_TICKS, bite_delay, catchable_ticks},
     growth::{self, FarmlandOutcome, ReedOutcome, farmland_outcome, reed_outcome},
     items::{
         ItemRegistry,
@@ -45,9 +47,9 @@ use coral_server::{
         registry::{NearbyPlayer, PlayerPositions, PlayerRegistry, next_entity_id},
     },
     projectile::{
-        self, ARROW_GROUND_LIFETIME_TICKS, ENDER_EYE_DROP_IN_FIVE, Flight, LARGE_FIREBALL_DAMAGE,
-        LARGE_FIREBALL_POWER, OWNER_GRACE_TICKS, Projectile, ProjectileKind, SMALL_FIREBALL_DAMAGE,
-        advance, arrow_critical_bonus_range, arrow_damage,
+        self, ARROW_GROUND_LIFETIME_TICKS, Arrow, ENDER_EYE_DROP_IN_FIVE, Flight,
+        LARGE_FIREBALL_DAMAGE, LARGE_FIREBALL_POWER, OWNER_GRACE_TICKS, Projectile, ProjectileKind,
+        SMALL_FIREBALL_DAMAGE, advance, arrow_critical_bonus_range, arrow_damage,
     },
     smelting::{can_smelt_into, fuel_burn_ticks, fuel_residue, furnace_needs_tick, smelt_result},
     tile_entities::TileEntityStore,
@@ -594,8 +596,11 @@ async fn arrow_struck_player(
     channels: &Channels,
     to_remove: &mut Vec<i32>,
 ) {
+    let Some(arrow) = proj.arrow() else {
+        return;
+    };
     let speed = (proj.vx.powi(2) + proj.vy.powi(2) + proj.vz.powi(2)).sqrt();
-    let mut damage = arrow_damage(speed, proj.damage_rating);
+    let mut damage = arrow_damage(speed, arrow.damage_rating);
     if proj.kind.is_critical() {
         damage += rand::rng().random_range(0..arrow_critical_bonus_range(damage));
     }
@@ -611,14 +616,17 @@ async fn arrow_struck_player(
     )
     .await;
 
-    if let Some(impulse) = effect::punch_impulse(proj.knockback_strength, proj.vx, proj.vz) {
+    if let Some(impulse) = effect::punch_impulse(arrow.knockback_strength, proj.vx, proj.vz) {
         channels
             .impulse_tx
             .send((target.uuid, impulse.0, impulse.1, impulse.2))
             .ok();
     }
-    if proj.burn_ticks > 0 {
-        channels.ignite_tx.send((target.uuid, proj.burn_ticks)).ok();
+    if arrow.burn_ticks > 0 {
+        channels
+            .ignite_tx
+            .send((target.uuid, arrow.burn_ticks))
+            .ok();
     }
 
     channels.arrow_stuck_tx.send(target.uuid).ok();
@@ -669,7 +677,18 @@ pub fn spawn_projectile_task(
                 let mut bursts: Vec<i32> = vec![];
                 let mut explosions: Vec<(f64, f64, f64)> = vec![];
                 let mut fires: Vec<(i32, i32, i32)> = vec![];
-                let mut impact_particles: Vec<(i32, f64, f64, f64, f32, i32, [i32; 2])> = vec![];
+
+                #[allow(clippy::type_complexity)]
+                let mut impact_particles: Vec<(
+                    i32,
+                    f64,
+                    f64,
+                    f64,
+                    f32,
+                    i32,
+                    [i32; 2],
+                )> = vec![];
+
                 let mut world_effects: Vec<(i32, f64, f64, f64, i32)> = vec![];
                 let mut landings: Vec<(f64, f64, f64)> = vec![];
                 let mut crit_cleared: Vec<i32> = vec![];
@@ -679,11 +698,14 @@ pub fn spawn_projectile_task(
                 for proj in list.iter_mut() {
                     proj.ticks_alive += 1;
 
-                    if let Some(ticks) = proj.ticks_in_ground {
+                    let entity_id = proj.entity_id;
+                    if let Some(arrow) = proj.arrow_mut()
+                        && let Some(ticks) = arrow.ticks_in_ground
+                    {
                         if ticks >= ARROW_GROUND_LIFETIME_TICKS {
-                            to_remove.push(proj.entity_id);
+                            to_remove.push(entity_id);
                         } else {
-                            proj.ticks_in_ground = Some(ticks + 1);
+                            arrow.ticks_in_ground = Some(ticks + 1);
                         }
                         continue;
                     }
@@ -804,7 +826,7 @@ pub fn spawn_projectile_task(
                             None => voxel_walk::point_at(stepped_from, stepped_to, hit_t),
                         };
                         match proj.kind {
-                            ProjectileKind::Arrow { .. } => {
+                            ProjectileKind::Arrow(..) => {
                                 if let Some(target) = &struck {
                                     arrow_struck_player(
                                         proj,
@@ -828,21 +850,86 @@ pub fn spawn_projectile_task(
                                 proj.vx = 0.0;
                                 proj.vy = 0.0;
                                 proj.vz = 0.0;
-                                proj.ticks_in_ground = Some(0);
 
-                                if proj.kind.is_critical() {
-                                    proj.kind = ProjectileKind::Arrow { critical: false };
-                                    crit_cleared.push(proj.entity_id);
+                                let entity_id = proj.entity_id;
+                                if let Some(arrow) = proj.arrow_mut() {
+                                    arrow.ticks_in_ground = Some(0);
+
+                                    if std::mem::take(&mut arrow.critical) {
+                                        crit_cleared.push(entity_id);
+                                    }
                                 }
 
                                 landings.push((proj.x, proj.y, proj.z));
 
                                 moves.push((proj.entity_id, proj.x, proj.y, proj.z, yaw, pitch));
                             }
-                            ProjectileKind::FishingHook => {
+                            ProjectileKind::FishingHook(..) => {
                                 proj.vx = 0.0;
                                 proj.vy = 0.0;
                                 proj.vz = 0.0;
+
+                                let in_water = {
+                                    let block = world
+                                        .get(
+                                            proj.x.floor() as i32,
+                                            proj.y.floor().clamp(0.0, 255.0) as u8,
+                                            proj.z.floor() as i32,
+                                        )
+                                        .await
+                                        .id;
+                                    block == blocks::WATER || block == blocks::FLOWING_WATER
+                                };
+                                let mut bit = false;
+                                if let Some(hook) = proj.hook_mut() {
+                                    let fresh_delay = || -> i32 {
+                                        bite_delay(
+                                            rand::rng()
+                                                .random_range(MIN_BITE_TICKS..=MAX_BITE_TICKS),
+                                            hook.lure,
+                                        )
+                                    };
+                                    if !in_water {
+                                        hook.bite_ticks = 0;
+                                        hook.catchable_ticks = 0;
+                                    } else if hook.catchable_ticks > 0 {
+                                        hook.catchable_ticks -= 1;
+                                        if hook.catchable_ticks == 0 {
+                                            hook.bite_ticks = fresh_delay();
+                                        }
+                                    } else if hook.bite_ticks > 0 {
+                                        hook.bite_ticks -= 1;
+                                        if hook.bite_ticks == 0 {
+                                            hook.catchable_ticks =
+                                                catchable_ticks(rand::rng().random_range(10..=30));
+                                            bit = true;
+                                        }
+                                    } else {
+                                        hook.bite_ticks = fresh_delay();
+                                    }
+                                }
+                                if bit {
+                                    channels
+                                        .sound_tx
+                                        .send(("random.splash", proj.x, proj.y, proj.z, 0.25, 63))
+                                        .ok();
+                                    channels
+                                        .particle_tx
+                                        .send((
+                                            proj.owner_entity_id,
+                                            4,
+                                            proj.x as f32,
+                                            proj.y as f32 + 0.1,
+                                            proj.z as f32,
+                                            0.2,
+                                            0.0,
+                                            0.2,
+                                            0.0,
+                                            8,
+                                            [0, 0],
+                                        ))
+                                        .ok();
+                                }
                             }
                             ProjectileKind::Fireball { large, .. } => {
                                 if let Some(target) = &struck {
@@ -1047,7 +1134,7 @@ pub fn spawn_projectile_task(
                     .meta_tx
                     .send(EntityMetadata {
                         entity_id: eid,
-                        entries: vec![(ProjectileKind::ARROW_FLAGS_INDEX, MetadataValue::Byte(0))],
+                        entries: vec![(Arrow::FLAGS_INDEX, MetadataValue::Byte(0))],
                     })
                     .ok();
             }
@@ -1211,6 +1298,111 @@ pub fn spawn_resource_monitor_task(monitor: Arc<ResourceMonitor>) {
         }
     });
 }
+const BREW_TICKS: i16 = 400;
+pub fn spawn_brewing_task(tile_entities: Arc<RwLock<TileEntityStore>>, channels: Channels) {
+    tokio::spawn(async move {
+        let mut interval = interval(Duration::from_ticks(1));
+        loop {
+            interval.tick().await;
+
+            let positions: Vec<(i32, i32, i32)> = {
+                let storage = tile_entities.read().await;
+                storage
+                    .brewing_positions()
+                    .filter(|pos| storage.get(pos).is_some_and(brewing_needs_tick))
+                    .collect()
+            };
+            if positions.is_empty() {
+                continue;
+            }
+            let mut storage = tile_entities.write().await;
+            for pos in &positions {
+                let Some(TileEntity::Brewing {
+                    bottles,
+                    ingredient,
+                    brew_ticks,
+                    ..
+                }) = storage.get_mut(pos)
+                else {
+                    continue;
+                };
+                if *brew_ticks > 0 {
+                    *brew_ticks -= 1;
+                    if *brew_ticks == 0 {
+                        finish_brew(bottles, ingredient);
+                    } else if !can_brew(bottles, ingredient.as_ref()) {
+                        *brew_ticks = 0;
+                    }
+                } else if can_brew(bottles, ingredient.as_ref()) {
+                    *brew_ticks = BREW_TICKS;
+                }
+
+                channels
+                    .block_entity_tx
+                    .send((
+                        pos.0,
+                        pos.1,
+                        pos.2,
+                        0,
+                        TileEntity::Brewing {
+                            bottles: bottles.clone(),
+                            ingredient: ingredient.clone(),
+                            brew_ticks: *brew_ticks,
+                            viewers: 0,
+                        },
+                    ))
+                    .ok();
+            }
+        }
+    });
+}
+
+fn brewing_needs_tick(tile: &TileEntity) -> bool {
+    match tile {
+        TileEntity::Brewing {
+            bottles,
+            ingredient,
+            brew_ticks,
+            ..
+        } => *brew_ticks > 0 || can_brew(bottles, ingredient.as_ref()),
+        _ => false,
+    }
+}
+fn can_brew(bottles: &[Option<ItemStack>; 3], ingredient: Option<&ItemStack>) -> bool {
+    let Some(ingredient) = ingredient else {
+        return false;
+    };
+    if ingredient.count == 0 {
+        return false;
+    }
+    bottles.iter().flatten().any(|bottle| {
+        bottle.item_id == items::POTION
+            && worth_brewing(bottle.metadata, ingredient.item_id, ingredient.metadata)
+    })
+}
+fn finish_brew(bottles: &mut [Option<ItemStack>; 3], ingredient: &mut Option<ItemStack>) {
+    let Some(stack) = ingredient.as_mut() else {
+        return;
+    };
+    let (id, meta) = (stack.item_id, stack.metadata);
+
+    for bottle in bottles.iter_mut().flatten() {
+        if bottle.item_id != items::POTION {
+            continue;
+        }
+        if !worth_brewing(bottle.metadata, id, meta) {
+            continue;
+        }
+        if let Some(result) = brew_result(bottle.metadata, id, meta) {
+            bottle.metadata = result;
+        }
+    }
+    stack.count -= 1;
+    if stack.count == 0 {
+        *ingredient = None;
+    }
+}
+
 pub fn spawn_furnace_task(
     tile_entities: Arc<RwLock<TileEntityStore>>,
     world: Arc<World>,

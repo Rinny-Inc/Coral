@@ -151,6 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await;
 
+    tasks::spawn_brewing_task(ctx.tile_entities.clone(), ctx.channels.clone());
     tasks::spawn_furnace_task(
         ctx.tile_entities.clone(),
         ctx.world.clone(),

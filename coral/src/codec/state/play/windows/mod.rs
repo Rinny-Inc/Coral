@@ -17,8 +17,10 @@ use crate::codec::{
     Codec, PlayerState, send_packet, state::play::windows::tile_entity::TileEntityWindow,
 };
 
+pub mod anvil;
 pub mod crafting;
 pub mod enchanting;
+pub mod slots;
 pub mod tile_entity;
 
 fn blank_tile_entity(block_id: u8) -> Option<TileEntity> {
@@ -27,6 +29,7 @@ fn blank_tile_entity(block_id: u8) -> Option<TileEntity> {
             items: vec![None; 27],
             viewers: 0,
         }),
+        blocks::ENDER_CHEST => Some(TileEntity::EnderChest { viewers: 0 }),
         blocks::FURNACE | blocks::LIT_FURNACE => Some(TileEntity::Furnace {
             input: None,
             fuel: None,
@@ -34,6 +37,12 @@ fn blank_tile_entity(block_id: u8) -> Option<TileEntity> {
             burn_ticks: 0,
             burn_ticks_total: 0,
             cook_ticks: 0,
+            viewers: 0,
+        }),
+        blocks::BREWING_STAND => Some(TileEntity::Brewing {
+            bottles: [None, None, None],
+            ingredient: None,
+            brew_ticks: 0,
             viewers: 0,
         }),
         _ => None,
@@ -59,6 +68,7 @@ pub async fn open_tile_entity_window(
         return false;
     };
 
+    state.open_window_block = block_id;
     let open_data = {
         let mut storage = tile_entities.write().await;
         let tile = storage.get_or_insert(pos, blank);
@@ -66,7 +76,7 @@ pub async fn open_tile_entity_window(
         if !tile.has_window() {
             return false;
         }
-        tile.open().await
+        tile.open(state).await
     };
 
     let Some(data) = open_data else { return false };
@@ -101,8 +111,17 @@ pub async fn open_tile_entity_window(
     send_packet(framed, WindowItems { window_id, slots }).await;
     state.open_window = Some(window_type);
 
-    if let Some(TileEntity::Chest { viewers, .. }) = tile_entities.read().await.get(&pos) {
-        chest_anim_tx.send((pos.0, pos.1, pos.2, *viewers)).ok();
+    let viewers = match tile_entities.read().await.get(&pos) {
+        Some(TileEntity::Chest { viewers, .. } | TileEntity::EnderChest { viewers }) => {
+            Some(*viewers)
+        }
+        _ => None,
+    };
+
+    if let Some(viewers) = viewers {
+        chest_anim_tx
+            .send((pos.0, pos.1, pos.2, viewers, block_id))
+            .ok();
         sound_tx
             .send((
                 "random.chestopen",
@@ -132,8 +151,9 @@ pub async fn handle_tile_entity_click(
     }
 
     let pos = match &open {
-        WindowType::Chest { pos, .. } => *pos,
-        WindowType::Furnace { pos, .. } => *pos,
+        WindowType::Chest { pos, .. }
+        | WindowType::Furnace { pos, .. }
+        | WindowType::Brewing { pos, .. } => *pos,
         _ => return false,
     };
 
@@ -211,7 +231,9 @@ pub async fn close_tile_entity_window(
         tile.close().await
     };
 
-    chest_anim_tx.send((pos.0, pos.1, pos.2, viewers)).ok();
+    chest_anim_tx
+        .send((pos.0, pos.1, pos.2, viewers, state.open_window_block))
+        .ok();
 
     if viewers == 0 {
         sound_tx
@@ -271,6 +293,14 @@ mod blank_tile_entity_tests {
         assert!(input.is_none() && fuel.is_none() && output.is_none());
         assert_eq!((burn_ticks, burn_ticks_total, cook_ticks), (0, 0, 0));
         assert_eq!(viewers, 0);
+    }
+
+    #[test]
+    fn an_ender_chest_gets_a_block_that_holds_nothing() {
+        match blank_tile_entity(130) {
+            Some(TileEntity::EnderChest { viewers }) => assert_eq!(viewers, 0),
+            other => panic!("ender chest got {other:?}"),
+        }
     }
 
     #[test]

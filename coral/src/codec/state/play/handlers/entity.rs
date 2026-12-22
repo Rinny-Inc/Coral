@@ -215,6 +215,8 @@ pub(in crate::codec::state::play) async fn use_entity(
     state: &mut PlayerState,
     ctx: &PlayCtx<'_>,
 ) -> Flow {
+    // TODO: Add Interact & InteractAt
+    #[allow(clippy::single_match)]
     match use_entity.action {
         UseEntityAction::Attack => {
             if state.gamemode == GameMode::Spectator {

@@ -3,8 +3,7 @@ use std::sync::Arc;
 use coral_protocol::packets::play::{
     chat::builder::ChatBuilder,
     inventory::{
-        ClickWindow, Inventory, ItemStack, OpenWindow, SetSlot, Slot, WindowItems, WindowProperty,
-        WindowType,
+        ClickWindow, ItemStack, OpenWindow, Slot, WindowItems, WindowProperty, WindowType,
     },
 };
 use coral_server::enchantment::{
@@ -23,6 +22,8 @@ use coral_world::world::World;
 use rand::RngExt;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
+
+use super::slots;
 
 use crate::codec::{Codec, PlayerState, send_packet, state::play::open_slots::OpenSlots};
 
@@ -269,15 +270,14 @@ pub async fn refresh(
         table.rolled = rolled.clone();
     }
 
-    let mut props = vec![(3i16, seed as i16)];
+    let mut props = vec![(3i16, (seed & -16) as i16)];
     for slot in 0..3 {
         props.push((slot as i16, offers[slot] as i16));
-        let (id, level) = rolled[slot]
+        let hint = rolled[slot]
             .first()
-            .map(|(id, level)| (*id, *level as i16))
-            .unwrap_or((-1, -1));
-        props.push((4 + slot as i16, id));
-        props.push((7 + slot as i16, level));
+            .map(|(id, level)| (*id & 0xFF) | ((*level as i16) << 8))
+            .unwrap_or(-1);
+        props.push((4 + slot as i16, hint));
     }
 
     for (property, value) in props {
@@ -346,14 +346,14 @@ pub async fn enchant(
     }
     state.xp_level -= charge.levels;
 
-    send_slot(
+    slots::send_slot(
         framed,
         window_id,
         SLOT_ITEM,
         state.open_slots.enchanting().and_then(|t| t.item.clone()),
     )
     .await;
-    send_slot(
+    slots::send_slot(
         framed,
         window_id,
         SLOT_LAPIS,
@@ -362,29 +362,6 @@ pub async fn enchant(
     .await;
     refresh(framed, state, world, window_id).await;
     true
-}
-
-pub async fn send_slot(
-    framed: &mut Framed<TcpStream, Codec>,
-    window_id: u8,
-    slot: i16,
-    item: Option<ItemStack>,
-) {
-    let (item_id, count, metadata, nbt) = item
-        .map(|s| (s.item_id, s.count, s.metadata, s.nbt))
-        .unwrap_or((-1, 0, 0, None));
-    send_packet(
-        framed,
-        SetSlot {
-            window_id: window_id as i8,
-            slot,
-            item_id,
-            count,
-            metadata,
-            nbt,
-        },
-    )
-    .await;
 }
 
 pub fn lapis_is_valid(stack: &ItemStack) -> bool {
@@ -443,7 +420,7 @@ pub async fn handle_click(
     }
     state.cursor_item = new_cursor;
 
-    send_slot(framed, window_id, slot, new_table).await;
+    slots::send_slot(framed, window_id, slot, new_table).await;
     refresh(framed, state, world, window_id).await;
     true
 }
@@ -458,23 +435,12 @@ pub async fn send_window_items(framed: &mut Framed<TcpStream, Codec>, state: &Pl
         slot_of_item(table.and_then(|t| t.item.as_ref())),
         slot_of_item(table.and_then(|t| t.lapis.as_ref())),
     ];
-    for packet_slot in 2..=37 {
-        let item = inventory_slot_for(packet_slot)
-            .and_then(Inventory::packet_to_internal)
-            .and_then(|internal| state.inventory.slots.get(internal))
-            .and_then(|slot| slot.as_ref());
-        slots.push(slot_of_item(item));
-    }
-
+    slots.extend(slots::inventory_slots(&state.inventory, SLOT_COUNT as i16));
     send_packet(framed, WindowItems { window_id, slots }).await;
 }
 
 fn slot_of_item(item: Option<&ItemStack>) -> Slot {
     item.map(Slot::from).unwrap_or(Slot::EMPTY)
-}
-
-pub fn inventory_slot_for(slot: i16) -> Option<i16> {
-    (SLOT_COUNT as i16..=37).contains(&slot).then_some(slot + 7)
 }
 
 pub fn remap_inventory_click(state: &PlayerState, click: ClickWindow) -> ClickWindow {
@@ -484,10 +450,7 @@ pub fn remap_inventory_click(state: &PlayerState, click: ClickWindow) -> ClickWi
     if click.window_id != window_id {
         return click;
     }
-    match inventory_slot_for(click.slot) {
-        Some(slot) => ClickWindow { slot, ..click },
-        None => click,
-    }
+    slots::remap_inventory_click(SLOT_COUNT as i16, click)
 }
 
 #[cfg(test)]
@@ -781,10 +744,10 @@ mod tests {
 
     #[test]
     fn the_lower_half_maps_onto_window_zero_seven_slots_later() {
-        assert_eq!(inventory_slot_for(2), Some(9));
-        assert_eq!(inventory_slot_for(28), Some(35));
-        assert_eq!(inventory_slot_for(29), Some(36));
-        assert_eq!(inventory_slot_for(37), Some(44));
+        assert_eq!(slots::player_slot(SLOT_COUNT as i16, 2), Some(9));
+        assert_eq!(slots::player_slot(SLOT_COUNT as i16, 28), Some(35));
+        assert_eq!(slots::player_slot(SLOT_COUNT as i16, 29), Some(36));
+        assert_eq!(slots::player_slot(SLOT_COUNT as i16, 37), Some(44));
     }
 
     #[test]
@@ -793,7 +756,8 @@ mod tests {
 
         let mut seen = std::collections::HashSet::new();
         for slot in 2..=37 {
-            let packet = inventory_slot_for(slot).expect("every lower slot maps");
+            let packet =
+                slots::player_slot(SLOT_COUNT as i16, slot).expect("every lower slot maps");
             let internal =
                 Inventory::packet_to_internal(packet).expect("and reaches an inventory index");
             assert!(
@@ -807,10 +771,56 @@ mod tests {
 
     #[test]
     fn the_tables_own_slots_are_not_inventory_slots() {
-        assert_eq!(inventory_slot_for(SLOT_ITEM), None);
-        assert_eq!(inventory_slot_for(SLOT_LAPIS), None);
-        assert_eq!(inventory_slot_for(38), None, "past the window");
-        assert_eq!(inventory_slot_for(-999), None, "the drop-outside slot");
+        assert_eq!(slots::player_slot(SLOT_COUNT as i16, SLOT_ITEM), None);
+        assert_eq!(slots::player_slot(SLOT_COUNT as i16, SLOT_LAPIS), None);
+        assert_eq!(
+            slots::player_slot(SLOT_COUNT as i16, 38),
+            None,
+            "past the window"
+        );
+        assert_eq!(
+            slots::player_slot(SLOT_COUNT as i16, -999),
+            None,
+            "the drop-outside slot"
+        );
+    }
+
+    #[test]
+    fn a_hint_carries_both_the_enchantment_and_its_level() {
+        let hint = (enchantment::SHARPNESS & 0xFF) | (3i16 << 8);
+        let as_client_sees_it = hint as i32;
+
+        assert_eq!(as_client_sees_it & 255, enchantment::SHARPNESS as i32);
+        assert_eq!((as_client_sees_it & 65280) >> 8, 3, "the client's level");
+        assert_ne!(
+            (as_client_sees_it & 65280) >> 8,
+            0,
+            "a level of zero renders the key itself"
+        );
+    }
+
+    #[test]
+    fn every_offerable_hint_survives_the_packing() {
+        for ench in enchantment::ALL {
+            for level in 1..=ench.max_level {
+                let hint = (ench.id & 0xFF) | ((level as i16) << 8);
+                let seen = hint as i32;
+                assert_eq!(seen & 255, ench.id as i32, "{} id", ench.name);
+                assert_eq!((seen & 65280) >> 8, level as i32, "{} level", ench.name);
+                assert!(
+                    hint >= 0,
+                    "{} at {level} packed to {hint}, which the client hides",
+                    ench.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_seed_is_sent_with_its_low_nibble_cleared() {
+        for seed in [0i32, 1, 15, 16, 31, -1, 1234567] {
+            assert_eq!((seed & -16) & 15, 0, "seed {seed} kept low bits");
+        }
     }
 
     #[test]

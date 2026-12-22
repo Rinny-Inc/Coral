@@ -3,11 +3,15 @@ use std::{
     path::Path,
 };
 
+use coral_protocol::packets::play::inventory::ItemStack;
 use coral_types::SavedEffect;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use uuid::Uuid;
 
-use crate::nbt::{NbtReader, NbtTag};
+use crate::{
+    item_nbt::{item_entry, read_item_entry, read_items, write_items},
+    nbt::{NbtReader, NbtTag},
+};
 
 pub const MAX_AIR_TICKS: i16 = 300;
 
@@ -22,7 +26,8 @@ pub struct PlayerData {
     pub food: i32,
     pub food_saturation: f32,
     pub gamemode: u8,
-    pub inventory: Vec<(i16, i16, u8, i16)>,
+    pub inventory: Vec<(i16, ItemStack)>,
+    pub ender_items: Vec<Option<ItemStack>>,
     pub held_slot: u8,
     pub xp_total: i32,
     pub bed_spawn: Option<(i32, i32, i32)>,
@@ -44,6 +49,7 @@ impl Default for PlayerData {
             food_saturation: 5.0,
             gamemode: 0,
             inventory: vec![],
+            ender_items: vec![None; 27],
             held_slot: 0,
             xp_total: 0,
             bed_spawn: None,
@@ -113,13 +119,13 @@ pub async fn load_player_data(world_dir: &Path, uuid: &Uuid) -> Option<PlayerDat
     let mut inventory = vec![];
     if let Some(inv_list) = root.get("Inventory").and_then(|t| t.as_list()) {
         for item in inv_list {
-            let slot = item.get("Slot").and_then(|t| t.as_i8()).unwrap_or(0) as i16;
-            let id = item.get("id").and_then(|t| t.as_i32()).unwrap_or(-1) as i16;
-            let count = item.get("Count").and_then(|t| t.as_i8()).unwrap_or(0) as u8;
-            let damage = item.get("Damage").and_then(|t| t.as_i16_val()).unwrap_or(0);
-            inventory.push((slot, id, count, damage));
+            if let Some(entry) = read_item_entry(item) {
+                inventory.push(entry);
+            }
         }
     }
+
+    let ender_items = read_items(root.get("EnderItems").and_then(|t| t.as_list()), 27);
 
     let held_slot = root
         .get("SelectedItemSlot")
@@ -189,6 +195,7 @@ pub async fn load_player_data(world_dir: &Path, uuid: &Uuid) -> Option<PlayerDat
         food_saturation,
         gamemode,
         inventory,
+        ender_items,
         held_slot,
         xp_total,
         bed_spawn,
@@ -201,16 +208,9 @@ pub async fn load_player_data(world_dir: &Path, uuid: &Uuid) -> Option<PlayerDat
 
 pub async fn save_player_data(world_dir: &Path, uuid: &Uuid, data: &PlayerData) {
     let mut inventory_list = vec![];
-    for (slot, id, count, damage) in &data.inventory {
-        if *id == -1 {
-            continue;
-        }
-        inventory_list.push(NbtTag::Compound(vec![
-            ("Slot".to_string(), NbtTag::Byte(*slot as i8)),
-            ("id".to_string(), NbtTag::Int(*id as i32)),
-            ("Count".to_string(), NbtTag::Byte(*count as i8)),
-            ("Damage".to_string(), NbtTag::Short(*damage)),
-        ]));
+
+    for (slot, stack) in &data.inventory {
+        inventory_list.push(item_entry(*slot, stack));
     }
 
     let mut root_field = vec![
@@ -240,6 +240,10 @@ pub async fn save_player_data(world_dir: &Path, uuid: &Uuid, data: &PlayerData) 
             NbtTag::Int(data.gamemode as i32),
         ),
         ("Inventory".to_string(), NbtTag::List(10, inventory_list)),
+        (
+            "EnderItems".to_string(),
+            NbtTag::List(10, write_items(&data.ender_items)),
+        ),
         (
             "SelectedItemSlot".to_string(),
             NbtTag::Int(data.held_slot as i32),
@@ -360,7 +364,57 @@ mod tests {
             food: 17,
             food_saturation: 2.5,
             gamemode: 1,
-            inventory: vec![(36, 278, 1, 12), (8, 1, 64, 0)],
+            inventory: vec![
+                (
+                    36,
+                    ItemStack {
+                        item_id: 278,
+                        count: 1,
+                        metadata: 12,
+                        durability: 0,
+                        nbt: Some(NbtTag::Compound(vec![(
+                            "ench".to_string(),
+                            NbtTag::List(
+                                10,
+                                vec![NbtTag::Compound(vec![
+                                    ("id".to_string(), NbtTag::Short(32)),
+                                    ("lvl".to_string(), NbtTag::Short(3)),
+                                ])],
+                            ),
+                        )])),
+                    },
+                ),
+                (
+                    8,
+                    ItemStack {
+                        item_id: 1,
+                        count: 64,
+                        metadata: 0,
+                        durability: 0,
+                        nbt: None,
+                    },
+                ),
+            ],
+            ender_items: {
+                let mut slots = vec![None; 27];
+                slots[26] = Some(ItemStack {
+                    item_id: 276,
+                    count: 1,
+                    metadata: 0,
+                    durability: 0,
+                    nbt: Some(NbtTag::Compound(vec![(
+                        "ench".to_string(),
+                        NbtTag::List(
+                            10,
+                            vec![NbtTag::Compound(vec![
+                                ("id".to_string(), NbtTag::Short(16)),
+                                ("lvl".to_string(), NbtTag::Short(5)),
+                            ])],
+                        ),
+                    )])),
+                });
+                slots
+            },
             held_slot: 5,
             xp_total: 4271,
             bed_spawn: Some((-100, 64, 250)),
@@ -380,7 +434,40 @@ mod tests {
         assert_eq!(back.gamemode, data.gamemode);
         assert_eq!(back.xp_total, data.xp_total);
         assert_eq!(back.bed_spawn, data.bed_spawn);
-        assert_eq!(back.inventory, data.inventory);
+        assert_eq!(back.inventory.len(), 2, "both items came back");
+        let (slot, pick) = &back.inventory[0];
+        assert_eq!(*slot, 36);
+        assert_eq!((pick.item_id, pick.count, pick.metadata), (278, 1, 12));
+        let ench = pick
+            .nbt
+            .as_ref()
+            .and_then(|t| t.get("ench"))
+            .and_then(|t| t.as_list())
+            .expect("the pickaxe is still enchanted after a save");
+        assert_eq!(ench[0].get("lvl").and_then(|t| t.as_i16_val()), Some(3));
+        let (slot, stone) = &back.inventory[1];
+        assert_eq!((*slot, stone.item_id, stone.count), (8, 1, 64));
+        assert!(stone.nbt.is_none(), "a plain block stays plain");
+        assert_eq!(back.ender_items.len(), 27, "the chest keeps its shape");
+        let sword = back.ender_items[26]
+            .as_ref()
+            .expect("the last ender slot still holds the sword");
+        assert_eq!(sword.item_id, 276);
+        assert_eq!(
+            sword
+                .nbt
+                .as_ref()
+                .and_then(|t| t.get("ench"))
+                .and_then(|t| t.as_list())
+                .and_then(|l| l[0].get("lvl"))
+                .and_then(|t| t.as_i16_val()),
+            Some(5),
+            "Sharpness V survives in an ender chest"
+        );
+        assert!(
+            back.ender_items[0].is_none(),
+            "and the empty slots stay empty"
+        );
         assert_eq!(back.held_slot, data.held_slot);
         assert_eq!(back.is_flying, data.is_flying);
         assert_eq!(back.fire_ticks, data.fire_ticks);
