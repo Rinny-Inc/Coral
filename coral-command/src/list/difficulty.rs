@@ -15,7 +15,7 @@ pub fn command(difficulty_tx: Arc<Sender<u8>>, difficulty: Arc<AtomicU8>) -> Com
             let current = difficulty.clone();
             async move {
                 if !ctx.is_op {
-                    return CommandResult::Error("No permission.".to_string());
+                    return CommandResult::NoPermission;
                 }
                 let Some(arg) = ctx.arg(1) else {
                     return CommandResult::Error(

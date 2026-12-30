@@ -42,6 +42,7 @@ use crate::{
         },
     },
     fluid_sim::queue_fluid_update,
+    tasks::spawn_world_drop,
 };
 
 async fn out_of_reach(
@@ -252,6 +253,24 @@ fn helmet_aqua_affinity(state: &PlayerState) -> bool {
         > 0
 }
 
+async fn remove_tile_entity_spilling_contents(bx: i32, by: i32, bz: i32, ctx: &PlayCtx<'_>) {
+    let Some(tile) = ctx.tile_entities.write().await.remove(&(bx, by, bz)) else {
+        return;
+    };
+    for stack in tile.contents() {
+        spawn_world_drop(
+            (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5),
+            (stack.item_id, stack.count, stack.metadata, stack.nbt),
+            ctx.entity_tracker,
+            ctx.item_spawn_times,
+            ctx.item_positions,
+            ctx.config.tracking.item,
+            ctx.channels,
+        )
+        .await;
+    }
+}
+
 async fn start_dig(dig: &PlayerDig, state: &mut PlayerState, ctx: &PlayCtx<'_>) -> Flow {
     let block = ctx.world.get(dig.x, dig.y, dig.z).await;
 
@@ -271,10 +290,7 @@ async fn start_dig(dig: &PlayerDig, state: &mut PlayerState, ctx: &PlayCtx<'_>) 
             ))
             .ok();
 
-        ctx.tile_entities
-            .write()
-            .await
-            .remove(&(dig.x, dig.y as i32, dig.z));
+        remove_tile_entity_spilling_contents(dig.x, dig.y as i32, dig.z, ctx).await;
         return Flow::Continue;
     }
     let in_water = state.is_head_in_water(ctx.world).await;
@@ -378,7 +394,7 @@ async fn finish_dig(
             ))
             .ok();
 
-        ctx.tile_entities.write().await.remove(&(bx, by, bz));
+        remove_tile_entity_spilling_contents(bx, by, bz, ctx).await;
 
         if !block.is_air() && block.id > 0 {
             let can_drop = can_harvest(
@@ -437,6 +453,7 @@ async fn finish_dig(
                     drop_id,
                     drop_count,
                     drop_metadata,
+                    None,
                 ));
                 ctx.channels
                     .item_tx
@@ -451,6 +468,7 @@ async fn finish_dig(
                         vx,
                         vy,
                         vz,
+                        None,
                     ))
                     .ok();
             }

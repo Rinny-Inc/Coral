@@ -26,7 +26,7 @@ pub fn command(
             let mob_spawn_tx = mob_spawn_tx.clone();
             async move {
                 if !ctx.is_op {
-                    return CommandResult::Error("No permission!".to_string());
+                    return CommandResult::NoPermission;
                 }
                 let Some(mob_name) = ctx.arg(1) else {
                     return CommandResult::Error("Usage: /summon <mob> [x, y, z]".to_string());

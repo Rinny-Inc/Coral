@@ -87,13 +87,14 @@ use crate::{
 };
 use handlers::{PlayCtx, flow, movement as movement_handler, session, world as world_handler};
 
+mod decorations;
 pub mod drag;
 mod handlers;
 mod interact;
-pub mod inventory_click;
+mod inventory_click;
 pub mod open_slots;
 mod ticking;
-pub mod windows;
+mod windows;
 
 /// How often does the server probes a connection
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -222,7 +223,7 @@ pub async fn play(
     let mut shutdown_rx = channels.shutdown_tx.subscribe();
     let mut sign_update_rx = channels.sign_update_tx.subscribe();
     let mut velocity_broadcast_rx = channels.velocity_broadcast_tx.subscribe();
-    let mut chest_anim_rx = channels.chest_anim_tx.subscribe();
+    let mut block_action_rx = channels.block_action_tx.subscribe();
     let mut furnace_update_rx = channels.furnace_update_tx.subscribe();
     let mut difficulty_rx = channels.difficulty_tx.subscribe();
     let mut explosion_rx = channels.explosion_tx.subscribe();
@@ -533,14 +534,14 @@ pub async fn play(
                     .build();
                 send_packet(framed, ChatMessageOut::from_json(&json)).await;
             }
-            Ok((x, y, z, viewers, block_type)) = chest_anim_rx.recv() => {
+            Ok((x, y, z, action_id, action_param, block_type)) = block_action_rx.recv() => {
                 input_budget = INPUT_BURST;
                 if state.loaded_chunks.contains(&((x >> 4), (z >> 4))) {
                     send_packet(framed, BlockAction {
                         x, y, z,
-                        action_id: 1,
-                        action_param: viewers,
-                        block_type: block_type as i32,
+                        action_id,
+                        action_param,
+                        block_type,
                     }).await;
                 }
             }
@@ -593,6 +594,7 @@ pub async fn play(
                         item_id: items::FIREWORKS,
                         item_count: 1,
                         item_damage: 0,
+                        nbt: None,
                     }).await;
                 }
             }
@@ -1249,7 +1251,7 @@ pub async fn play(
                     }).await;
                 }
             }
-            Ok((eid, x, y, z, item_id, count, metadata, vx, vy, vz)) = item_rx.recv() => {
+            Ok((eid, x, y, z, item_id, count, metadata, vx, vy, vz, nbt)) = item_rx.recv() => {
                 input_budget = INPUT_BURST;
                 let (my_x, _, my_z) = state.last_position;
                 if !entity_tracker.read().await.is_visible_to(eid, my_x, my_z) {
@@ -1269,7 +1271,8 @@ pub async fn play(
                     index: ItemEntityMetadata::ITEM_INDEX,
                     item_id,
                     item_count: count,
-                    item_damage: metadata
+                    item_damage: metadata,
+                    nbt
                 }).await;
             }
             Ok(message) = chat_rx.recv() => {
@@ -1378,7 +1381,7 @@ pub async fn play(
     close_tile_entity_window(
         state,
         &tile_entities,
-        &channels.chest_anim_tx,
+        &channels.block_action_tx,
         &channels.sound_tx,
     )
     .await;
@@ -1430,6 +1433,7 @@ async fn spawn_catch(
         stack.item_id,
         stack.count,
         stack.metadata,
+        stack.nbt.clone(),
     ));
     ctx.channels
         .item_tx
@@ -1444,6 +1448,7 @@ async fn spawn_catch(
             velocity.0,
             velocity.1,
             velocity.2,
+            stack.nbt.clone(),
         ))
         .ok();
     ctx.channels
@@ -1491,6 +1496,7 @@ async fn spawn_dropped_item(
         stack.item_id,
         stack.count,
         stack.metadata,
+        stack.nbt.clone(),
     ));
     channels
         .item_tx
@@ -1505,6 +1511,7 @@ async fn spawn_dropped_item(
             vx,
             vy,
             vz,
+            stack.nbt.clone(),
         ))
         .ok();
 }
@@ -1784,6 +1791,7 @@ async fn drop_item_in_world(
         stack.item_id,
         stack.count,
         stack.metadata,
+        stack.nbt.clone(),
     ));
     channels
         .item_tx
@@ -1798,6 +1806,7 @@ async fn drop_item_in_world(
             vx,
             vy,
             vz,
+            stack.nbt.clone(),
         ))
         .ok();
 }

@@ -264,7 +264,7 @@ impl From<io::Error> for UpdateError {
     }
 }
 
-pub async fn run(config: UpdaterConfig, restart_tx: Arc<Sender<PathBuf>>) {
+pub async fn run(config: UpdaterConfig, stop_tx: Arc<Sender<Option<PathBuf>>>) {
     if !config.enabled {
         return;
     }
@@ -290,7 +290,7 @@ pub async fn run(config: UpdaterConfig, restart_tx: Arc<Sender<PathBuf>>) {
 
     match check(&client, &current, channel, config.mode).await {
         Ok(Some(exe)) => {
-            if restart_tx.send(exe).is_err() {
+            if stop_tx.send(Some(exe)).is_err() {
                 tracing::error!(
                     "[Updater] Nothing is listening for the restart request; the update is \
                           installed and will apply on next restart!"

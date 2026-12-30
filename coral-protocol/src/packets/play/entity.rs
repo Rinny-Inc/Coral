@@ -535,6 +535,16 @@ pub enum TileEntity {
         items: Vec<Option<ItemStack>>,
         viewers: u8,
     },
+    FlowerPot {
+        item_id: i16,
+        metadata: i16,
+    },
+    NoteBlock {
+        note: u8,
+    },
+    Jukebox {
+        record_id: i16,
+    },
     Brewing {
         bottles: [Option<ItemStack>; 3],
         ingredient: Option<ItemStack>,
@@ -553,6 +563,54 @@ pub enum TileEntity {
         cook_ticks: i16,
         viewers: u8,
     },
+}
+impl TileEntity {
+    pub fn contents(&self) -> Vec<ItemStack> {
+        match self {
+            TileEntity::Chest { items, .. } => items.iter().flatten().cloned().collect(),
+            TileEntity::Furnace {
+                input,
+                fuel,
+                output,
+                ..
+            } => [input, fuel, output]
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect(),
+            TileEntity::Brewing {
+                bottles,
+                ingredient,
+                ..
+            } => bottles
+                .iter()
+                .chain(std::iter::once(ingredient))
+                .flatten()
+                .cloned()
+                .collect(),
+            TileEntity::FlowerPot { item_id, metadata } if *item_id > 0 => vec![ItemStack {
+                item_id: *item_id,
+                count: 1,
+                metadata: *metadata,
+                durability: 0,
+                nbt: None,
+            }],
+            TileEntity::Jukebox { record_id } if *record_id > 0 => vec![ItemStack {
+                item_id: *record_id,
+                count: 1,
+                metadata: 0,
+                durability: 0,
+                nbt: None,
+            }],
+            TileEntity::EnderChest { .. }
+            | TileEntity::FlowerPot { .. }
+            | TileEntity::NoteBlock { .. }
+            | TileEntity::Jukebox { .. }
+            | TileEntity::Sign { .. }
+            | TileEntity::Skull { .. }
+            | TileEntity::Banner { .. } => vec![],
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -578,7 +636,11 @@ impl PacketOut for UpdateBlockEntity {
 
 // FIXME do an enum
 pub mod block_entity_action {
+    pub const MOB_SPAWNER: u8 = 1;
+    pub const COMMAND_BLOCK: u8 = 2;
+    pub const BEACON: u8 = 3;
     pub const SKULL: u8 = 4;
+    pub const FLOWER_POT: u8 = 5;
     pub const BANNER: u8 = 6;
 }
 
@@ -680,6 +742,90 @@ mod spawn_player_tests {
         assert_eq!(
             position_bytes(&spawn_at(-8.5, 64.0, -2000.5)),
             (-272, 2048, -64_016)
+        );
+    }
+}
+
+#[cfg(test)]
+mod contents_tests {
+    use super::*;
+
+    fn stack(item_id: i16) -> ItemStack {
+        ItemStack {
+            item_id,
+            count: 1,
+            metadata: 0,
+            durability: 0,
+            nbt: None,
+        }
+    }
+
+    #[test]
+    fn a_chest_spills_only_the_slots_that_hold_something() {
+        let mut items = vec![None; 27];
+        items[0] = Some(stack(276));
+        items[26] = Some(stack(278));
+
+        let spilled = TileEntity::Chest { items, viewers: 0 }.contents();
+        assert_eq!(spilled.len(), 2);
+        assert_eq!(spilled[0].item_id, 276);
+        assert_eq!(spilled[1].item_id, 278);
+    }
+
+    #[test]
+    fn a_furnace_spills_all_three_of_its_slots() {
+        let spilled = TileEntity::Furnace {
+            input: Some(stack(15)),
+            fuel: Some(stack(263)),
+            output: Some(stack(265)),
+            viewers: 0,
+            burn_ticks: 0,
+            cook_ticks: 0,
+            burn_ticks_total: 0,
+        }
+        .contents();
+        assert_eq!(spilled.len(), 3);
+
+        let empty = TileEntity::Furnace {
+            input: None,
+            fuel: None,
+            output: None,
+            viewers: 0,
+            burn_ticks: 0,
+            cook_ticks: 0,
+            burn_ticks_total: 0,
+        }
+        .contents();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_brewing_stand_spills_its_bottles_and_its_ingredient() {
+        let spilled = TileEntity::Brewing {
+            bottles: [Some(stack(373)), None, Some(stack(373))],
+            ingredient: Some(stack(377)),
+            brew_ticks: 220,
+            viewers: 0,
+        }
+        .contents();
+        assert_eq!(spilled.len(), 3, "two bottles and the nether wart");
+        assert_eq!(spilled[2].item_id, 377, "the ingredient comes last");
+
+        let empty = TileEntity::Brewing {
+            bottles: [None, None, None],
+            ingredient: None,
+            brew_ticks: 0,
+            viewers: 0,
+        }
+        .contents();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn an_ender_chest_spills_nothing() {
+        assert!(
+            TileEntity::EnderChest { viewers: 0 }.contents().is_empty(),
+            "breaking one would duplicate every ender inventory on the server"
         );
     }
 }

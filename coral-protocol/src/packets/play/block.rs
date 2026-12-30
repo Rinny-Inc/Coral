@@ -1,5 +1,7 @@
 use std::io::Error;
 
+use coral_types::nbt::NbtTag;
+
 use crate::{
     packets::{PacketIn, PacketOut, play::inventory::Slot},
     reader::Reader,
@@ -269,6 +271,7 @@ pub struct ItemEntityMetadata {
     pub item_id: i16,
     pub item_count: u8,
     pub item_damage: i16,
+    pub nbt: Option<NbtTag>,
 }
 impl ItemEntityMetadata {
     /// Index a dropped item and a thrown potion keep their stack in
@@ -281,10 +284,13 @@ impl PacketOut for ItemEntityMetadata {
         writer.write_varint(0x1C);
         writer.write_varint(self.entity_id);
         writer.write_byte((5 << 5) | (self.index & 0x1F));
-        writer.write_i16(self.item_id);
-        writer.write_byte(self.item_count);
-        writer.write_i16(self.item_damage);
-        writer.write_byte(0);
+        Slot {
+            item_id: self.item_id,
+            count: self.item_count,
+            metadata: self.item_damage,
+            nbt: self.nbt.clone(),
+        }
+        .write(writer);
         writer.write_byte(0x7F);
         Ok(())
     }

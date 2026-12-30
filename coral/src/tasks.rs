@@ -52,7 +52,7 @@ use coral_server::{
         SMALL_FIREBALL_DAMAGE, advance, arrow_critical_bonus_range, arrow_damage,
     },
     smelting::{can_smelt_into, fuel_burn_ticks, fuel_residue, furnace_needs_tick, smelt_result},
-    tile_entities::TileEntityStore,
+    tile_entities::{TileEntityStore, prepare_save},
     voxel_walk::{self, MAX_BLOCKS_PER_STEP, VoxelWalk},
 };
 use coral_types::{
@@ -61,7 +61,6 @@ use coral_types::{
     ids::{blocks, effects as effects_ids, items, particles},
 };
 use coral_world::{
-    anvil::tile_entity_to_nbt,
     blocks::{Block, fluid::occludes_ray, registry::BlockRegistry},
     nbt::NbtTag,
     random_tick,
@@ -100,7 +99,7 @@ enum Stop {
 
 pub fn spawn_shutdown_task(
     shutdown_signal: Arc<Sender<bool>>,
-    restart_tx: Arc<Sender<PathBuf>>,
+    stop_tx: Arc<Sender<Option<PathBuf>>>,
     chat_tx: Arc<Sender<String>>,
     restart_grace: Duration,
     restart_plan: RestartPlan,
@@ -109,14 +108,17 @@ pub fn spawn_shutdown_task(
     world_dir: PathBuf,
     tile_entities: Arc<RwLock<TileEntityStore>>,
 ) {
-    let mut restart_rx = restart_tx.subscribe();
+    let mut stop_rx = stop_tx.subscribe();
     tokio::spawn(async move {
-        drop(restart_tx);
+        drop(stop_tx);
         let stop = tokio::select! {
             _ = tokio::signal::ctrl_c() => Stop::Exit,
-            Ok(exe) = restart_rx.recv() => {
-                warn_players(&chat_tx, &player_registry, restart_grace).await;
-                Stop::Restart(exe)
+            Ok(exe_opt) = stop_rx.recv() => {
+                if let Some(exe) = exe_opt {
+                    warn_players(&chat_tx, &player_registry, restart_grace).await;
+                    return Stop::Restart(exe);
+                }
+                Stop::Exit
             }
         };
         tracing::info!("Shutting down, kicking players..");
@@ -130,7 +132,7 @@ pub fn spawn_shutdown_task(
         }
         tracing::info!("Saving world..");
 
-        let tile_entities_by_chunk = prepare_tile_entity_save(&world, &tile_entities).await;
+        let tile_entities_by_chunk = prepare_save(&world, &tile_entities).await;
         world.save(&world_dir, &tile_entities_by_chunk).await;
         match stop {
             Stop::Exit => {
@@ -143,43 +145,6 @@ pub fn spawn_shutdown_task(
             }
         }
     });
-}
-
-async fn prepare_tile_entity_save(
-    world: &World,
-    tile_entities: &RwLock<TileEntityStore>,
-) -> HashMap<(i32, i32), Vec<NbtTag>> {
-    let mut wanted: HashSet<(i32, i32)> = world.blocks.dirty_chunks.read().await.clone();
-
-    let (by_chunk, changed) = {
-        let mut all_tiles = tile_entities.write().await;
-        let changed = all_tiles.take_dirty();
-        wanted.extend(changed.iter().copied());
-        let by_chunk = tile_entity_nbt_by_chunk(&all_tiles, &wanted);
-        (by_chunk, changed)
-    };
-    for (cx, cz) in changed {
-        world.blocks.mark_chunk_dirty(cx, cz).await;
-    }
-
-    by_chunk
-}
-
-fn tile_entity_nbt_by_chunk(
-    store: &TileEntityStore,
-    wanted: &HashSet<(i32, i32)>,
-) -> HashMap<(i32, i32), Vec<NbtTag>> {
-    store
-        .chunks()
-        .filter(|(chunk, _)| wanted.contains(chunk))
-        .map(|(chunk, tiles)| {
-            let nbt = tiles
-                .iter()
-                .filter_map(|((x, y, z), tile)| tile_entity_to_nbt(*x, *y, *z, tile))
-                .collect();
-            (*chunk, nbt)
-        })
-        .collect()
 }
 
 /// Tell whoever is online that the server is about to go, and give them the
@@ -384,10 +349,11 @@ pub fn spawn_console_task(dispatcher: Arc<CommandDispatcher>, chat_tx: Arc<Sende
             match dispatcher.dispatch(ctx).await {
                 CommandResult::Success(msg) => tracing::info!("[CONSOLE] {}", msg),
                 CommandResult::Error(msg) => tracing::error!("[CONSOLE ERROR] {}", msg),
+                CommandResult::Unknown => tracing::info!("[CONSOLE] Unknown command."),
                 CommandResult::Broadcast(msg) => {
                     chat_tx.send(ChatBuilder::plain_json(&msg)).ok();
                 }
-                CommandResult::None => {}
+                _ => continue,
             }
         }
     });
@@ -402,7 +368,7 @@ pub fn spawn_world_save_task(
         let mut interval = interval(Duration::from_secs(auto_save_interval));
         loop {
             interval.tick().await;
-            let tile_entities_by_chunk = prepare_tile_entity_save(&world, &tile_entities).await;
+            let tile_entities_by_chunk = prepare_save(&world, &tile_entities).await;
             world.save(&world_dir, &tile_entities_by_chunk).await;
             tracing::info!("[World] Auto-Saved.");
         }
@@ -1181,7 +1147,7 @@ pub fn spawn_projectile_task(
             for (x, y, z) in eye_drop {
                 spawn_world_drop(
                     (x, y, z),
-                    (items::ENDER_EYE, 1, 0),
+                    (items::ENDER_EYE, 1, 0, None),
                     &entity_tracker,
                     &item_spawn_times,
                     &item_positions,
@@ -1599,7 +1565,7 @@ pub fn spawn_explosion_task(
                 {
                     spawn_world_drop(
                         (bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5),
-                        (item_id, count, metadata),
+                        (item_id, count, metadata, None),
                         &entity_tracker,
                         &item_spawn_times,
                         &item_positions,
@@ -1715,9 +1681,9 @@ pub fn spawn_explosion_task(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn spawn_world_drop(
+pub async fn spawn_world_drop(
     (x, y, z): (f64, f64, f64),
-    (item_id, count, metadata): (i16, u8, i16),
+    (item_id, count, metadata, nbt): (i16, u8, i16, Option<NbtTag>),
     entity_tracker: &Arc<RwLock<EntityTracker>>,
     item_spawn_times: &Arc<RwLock<HashMap<i32, Instant>>>,
     item_positions: &Arc<RwLock<DroppedItems>>,
@@ -1733,10 +1699,16 @@ async fn spawn_world_drop(
         .write()
         .await
         .insert(entity_id, Instant::now());
-    item_positions
-        .write()
-        .await
-        .insert((entity_id, x, y, z, item_id, count, metadata));
+    item_positions.write().await.insert((
+        entity_id,
+        x,
+        y,
+        z,
+        item_id,
+        count,
+        metadata,
+        nbt.clone(),
+    ));
 
     let mut rng = rand::rng();
     let spread = |rng: &mut rand::rngs::ThreadRng| (rng.random::<f64>() - 0.5) * 0.4;
@@ -1753,6 +1725,7 @@ async fn spawn_world_drop(
             spread(&mut rng),
             0.2,
             spread(&mut rng),
+            nbt,
         ))
         .ok();
 }
@@ -1949,7 +1922,7 @@ async fn land_falling_block(
     if let Some((item_id, count, item_meta)) = block_drop(block_id, metadata) {
         spawn_world_drop(
             (entity.x, entity.y, entity.z),
-            (item_id, count, item_meta),
+            (item_id, count, item_meta, None),
             entity_tracker,
             item_spawn_times,
             item_positions,
@@ -1980,7 +1953,7 @@ pub fn spawn_mob_task(
                 for (item_id, count) in drops {
                     spawn_world_drop(
                         (x, y + 0.5, z),
-                        (item_id, count, 0),
+                        (item_id, count, 0, None),
                         &entity_tracker,
                         &item_spawn_times,
                         &item_positions,
@@ -2039,7 +2012,7 @@ pub fn spawn_item_physics_task(
 
         loop {
             tokio::select! {
-                Ok((eid, x, y, z, _, _, _, vx, vy, vz)) = drops.recv() => {
+                Ok((eid, x, y, z, _, _, _, vx, vy, vz, _)) = drops.recv() => {
                     moving.insert(eid, ItemMotion::new(x, y, z, vx, vy, vz));
                 }
                 _ = interval.tick() => {

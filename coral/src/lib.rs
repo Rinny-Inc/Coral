@@ -1,9 +1,6 @@
 use std::{
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicI64, AtomicU8},
-    },
+    sync::Arc,
 };
 
 use coral_command::{
@@ -20,17 +17,18 @@ use coral_server::{
     ops::OpsFile,
     player::{Player, registry::PlayerRegistry},
     projectile::ProjectileKind,
+    tile_entities::TileEntityStore,
     whitelist::WhitelistFile,
 };
 use coral_types::{
-    BedUpdate, BlockUpdate, BreakAnimation, ChestAnimation, DamageEvent, DespawnEntity,
+    BedUpdate, BlockActionEvent, BlockUpdate, BreakAnimation, DamageEvent, DespawnEntity,
     EntityStatusBroadcast, EntityVelocityUpdate, EquipmentUpdate, ExplosionEvent, ExplosionRequest,
     FallingMove, FallingSpawn, GamemodeUpdate, ItemDrop, ItemPickup, ItemRest, KickRequest,
     MobAttackBroadcast, MobDeath, MobMoveBroadcast, MobSpawnBroadcast, ParticleEffect, PingUpdate,
     PrivateMessage, ProjectileMove, SignUpdate, SoundEffect, SplashEffect, TeleportRequest,
     TimeUpdate, TntPrime, WorldEffectEvent, XpOrbMove, XpOrbSpawn, XpPickup,
 };
-use coral_world::{spawn::SpawnPos, weather::WeatherState};
+use coral_world::{spawn::SpawnPos, weather::WeatherState, world::World};
 use tokio::sync::{
     RwLock,
     broadcast::{Sender, channel},
@@ -66,6 +64,7 @@ pub struct Channels {
     pub equip_tx: Arc<Sender<EquipmentUpdate>>,
     pub sound_tx: Arc<Sender<SoundEffect>>,
     pub shutdown_tx: Arc<Sender<bool>>,
+    pub stop_tx: Arc<Sender<Option<PathBuf>>>,
     pub particle_tx: Arc<Sender<ParticleEffect>>,
     pub projectile_spawn_tx: Arc<Sender<ProjectileSpawn>>,
     pub projectile_move_tx: Arc<Sender<ProjectileMove>>,
@@ -80,7 +79,7 @@ pub struct Channels {
     pub kick_rq_tx: Arc<Sender<KickRequest>>,
     pub sign_update_tx: Arc<Sender<SignUpdate>>,
     pub velocity_broadcast_tx: Arc<Sender<EntityVelocityUpdate>>,
-    pub chest_anim_tx: Arc<Sender<ChestAnimation>>,
+    pub block_action_tx: Arc<Sender<BlockActionEvent>>,
     pub furnace_update_tx: Arc<Sender<(i32, i32, i32)>>,
     pub difficulty_tx: Arc<Sender<u8>>,
     pub explosion_rq_tx: Arc<Sender<ExplosionRequest>>,
@@ -123,6 +122,7 @@ impl Channels {
             equip_tx: Arc::new(channel::<EquipmentUpdate>(100).0),
             sound_tx: Arc::new(channel::<SoundEffect>(100).0),
             shutdown_tx: Arc::new(channel::<bool>(1).0),
+            stop_tx: Arc::new(channel::<Option<PathBuf>>(1).0),
             particle_tx: Arc::new(channel::<ParticleEffect>(100).0),
             projectile_spawn_tx: Arc::new(channel::<ProjectileSpawn>(100).0),
             projectile_move_tx: Arc::new(channel::<ProjectileMove>(200).0),
@@ -137,7 +137,7 @@ impl Channels {
             kick_rq_tx: Arc::new(channel::<KickRequest>(5).0),
             sign_update_tx: Arc::new(channel::<SignUpdate>(5).0),
             velocity_broadcast_tx: Arc::new(channel::<EntityVelocityUpdate>(100).0),
-            chest_anim_tx: Arc::new(channel::<ChestAnimation>(30).0),
+            block_action_tx: Arc::new(channel::<BlockActionEvent>(30).0),
             furnace_update_tx: Arc::new(channel::<(i32, i32, i32)>(100).0),
             difficulty_tx: Arc::new(channel::<u8>(4).0),
             explosion_rq_tx: Arc::new(channel::<ExplosionRequest>(16).0),
@@ -190,8 +190,8 @@ pub async fn register_commands(
     resource_monitor: &Arc<ResourceMonitor>,
     spawn_point: &Arc<RwLock<SpawnPos>>,
     world_dir: &Arc<PathBuf>,
-    world_time: &Arc<AtomicI64>,
-    world_difficulty: &Arc<AtomicU8>,
+    world: &Arc<World>,
+    tile_entities: &Arc<RwLock<TileEntityStore>>,
 ) {
     dispatcher.register(list::version::command()).await;
     dispatcher
@@ -270,12 +270,22 @@ pub async fn register_commands(
         .register(list::ping::command(player_registry.clone()))
         .await;
     dispatcher
-        .register(list::time::command(world_time.clone()))
+        .register(list::time::command(world.time.clone()))
         .await;
     dispatcher
         .register(list::difficulty::command(
             channels.difficulty_tx.clone(),
-            world_difficulty.clone(),
+            world.difficulty.clone(),
+        ))
+        .await;
+    dispatcher
+        .register(list::stop::command(channels.stop_tx.clone()))
+        .await;
+    dispatcher
+        .register(list::save_all::command(
+            world.clone(),
+            world_dir.as_ref().clone(),
+            tile_entities.clone(),
         ))
         .await;
 }

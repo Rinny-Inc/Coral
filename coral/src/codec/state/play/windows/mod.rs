@@ -6,7 +6,7 @@ use coral_protocol::packets::play::{
     inventory::{ClickWindow, OpenWindow, SetSlot, Slot, WindowItems, WindowType},
 };
 use coral_server::tile_entities::TileEntityStore;
-use coral_types::{ChestAnimation, ids::blocks};
+use coral_types::{BlockActionEvent, ids::blocks};
 use tokio::{
     net::TcpStream,
     sync::{RwLock, broadcast::Sender},
@@ -55,7 +55,7 @@ pub async fn open_tile_entity_window(
     pos: (i32, i32, i32),
     block_id: u8,
     tile_entities: &Arc<RwLock<TileEntityStore>>,
-    chest_anim_tx: &Arc<Sender<ChestAnimation>>,
+    block_action_tx: &Arc<Sender<BlockActionEvent>>,
     sound_tx: &Arc<Sender<crate::SoundEffect>>,
 ) -> bool {
     state.window_id_counter = state.window_id_counter.wrapping_add(1);
@@ -119,8 +119,8 @@ pub async fn open_tile_entity_window(
     };
 
     if let Some(viewers) = viewers {
-        chest_anim_tx
-            .send((pos.0, pos.1, pos.2, viewers, block_id))
+        block_action_tx
+            .send((pos.0, pos.1, pos.2, 1, viewers, block_id as i32))
             .ok();
         sound_tx
             .send((
@@ -211,7 +211,7 @@ pub async fn handle_tile_entity_click(
 pub async fn close_tile_entity_window(
     state: &mut PlayerState,
     tile_entities: &Arc<RwLock<TileEntityStore>>,
-    chest_anim_tx: &Arc<Sender<ChestAnimation>>,
+    block_action_tx: &Arc<Sender<BlockActionEvent>>,
     sound_tx: &Arc<Sender<crate::SoundEffect>>,
 ) {
     let Some(open) = state.open_window.take() else {
@@ -223,16 +223,20 @@ pub async fn close_tile_entity_window(
         _ => return,
     };
 
-    let viewers = {
+    let (viewers, block_id) = {
         let mut storage = tile_entities.write().await;
         let Some(tile) = storage.get_mut(&pos) else {
             return;
         };
-        tile.close().await
+        let block_id = match tile {
+            TileEntity::EnderChest { .. } => blocks::ENDER_CHEST,
+            _ => blocks::CHEST,
+        };
+        (tile.close().await, block_id)
     };
 
-    chest_anim_tx
-        .send((pos.0, pos.1, pos.2, viewers, state.open_window_block))
+    block_action_tx
+        .send((pos.0, pos.1, pos.2, 1, viewers, block_id as i32))
         .ok();
 
     if viewers == 0 {

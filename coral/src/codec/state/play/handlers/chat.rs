@@ -52,13 +52,28 @@ pub(in crate::codec::state::play) async fn chat_message(
                 )
                 .await;
             }
+            CommandResult::Unknown => {
+                send_packet(
+                    framed,
+                    ChatBuilder::new("Unknown Command. Type \"/help\" for help.").into_packet(),
+                )
+                .await;
+            }
+            CommandResult::NoPermission => {
+                send_packet(
+                    framed,
+                    ChatBuilder::new("No permission.")
+                        .color(ChatColor::Red)
+                        .into_packet(),
+                )
+                .await;
+            }
             CommandResult::Broadcast(msg) => {
                 ctx.channels
                     .chat_tx
                     .send(ChatBuilder::plain_json(&msg))
                     .ok();
             }
-            CommandResult::None => {}
         }
         return Flow::Continue;
     }

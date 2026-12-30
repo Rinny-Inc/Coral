@@ -17,7 +17,7 @@ pub fn command(player_registry: Arc<PlayerRegistry>, dmg_tx: Arc<Sender<DamageEv
             let tx = dmg_tx.clone();
             async move {
                 if !ctx.is_op {
-                    return CommandResult::Error("No permission.".to_string());
+                    return CommandResult::NoPermission;
                 }
                 let target_name = ctx.arg(1).unwrap_or(&ctx.sender);
                 let players = registry.get_all().await;

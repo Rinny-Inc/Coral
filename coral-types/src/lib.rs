@@ -2,6 +2,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use uuid::Uuid;
 
+use crate::nbt::NbtTag;
+
 pub mod ext;
 pub mod ids;
 pub mod nbt;
@@ -13,13 +15,25 @@ pub type PingUpdate = (Uuid, i32);
 pub type BlockUpdate = (i32, i32, i32, i32, u8);
 pub type BreakAnimation = (i32, i32, i32, i32, u8);
 pub type DespawnEntity = Vec<i32>;
-pub type ItemInfo = (i32, f64, f64, f64, i16, u8, i16);
+pub type ItemInfo = (i32, f64, f64, f64, i16, u8, i16, Option<NbtTag>);
 pub type ExplosionRequest = (f64, f64, f64, f32);
 pub type FallingSpawn = (i32, u8, i32, f64, f64, f64, f64, f64, f64);
 pub type FallingMove = (i32, f64, f64, f64);
 pub type TntPrime = (f64, f64, f64, u16);
 pub type ItemPickup = (i32, Uuid, i32);
-pub type ItemDrop = (i32, f64, f64, f64, i16, u8, i16, f64, f64, f64);
+pub type ItemDrop = (
+    i32,
+    f64,
+    f64,
+    f64,
+    i16,
+    u8,
+    i16,
+    f64,
+    f64,
+    f64,
+    Option<NbtTag>,
+);
 pub type ItemRest = (i32, f64, f64, f64);
 pub type TimeUpdate = (i64, i64);
 pub type EquipmentUpdate = (i32, i16, i16, u8, i16);
@@ -36,7 +50,7 @@ pub type TeleportRequest = (Uuid, f64, f64, f64);
 pub type KickRequest = (Uuid, String);
 pub type SignUpdate = (i32, i32, i32, [String; 4]);
 pub type EntityVelocityUpdate = (i32, f64, f64, f64);
-pub type ChestAnimation = (i32, i32, i32, u8, u8);
+pub type BlockActionEvent = (i32, i32, i32, u8, u8, i32);
 pub type MobSpawnBroadcast = (i32, u8, f64, f64, f64, f32, f32, f32, f32);
 pub type MobMoveBroadcast = (i32, f64, f64, f64, f32, f32, f32, bool);
 pub type MobAttackBroadcast = (Uuid, f32, i32);

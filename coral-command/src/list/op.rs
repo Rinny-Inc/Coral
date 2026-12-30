@@ -17,7 +17,7 @@ pub fn command(player_registry: Arc<PlayerRegistry>, ops: Arc<RwLock<OpsFile>>) 
             let ops = ops.clone();
             async move {
                 if !ctx.is_op {
-                    return CommandResult::Error("No permission.".to_string());
+                    return CommandResult::NoPermission;
                 }
                 let Some(target_name) = ctx.arg(1) else {
                     return CommandResult::Error("Usage: /op <player>".to_string());

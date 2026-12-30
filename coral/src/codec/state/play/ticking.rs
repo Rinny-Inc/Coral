@@ -193,10 +193,10 @@ async fn tick_item_pickup(
 
         let nearby: Vec<ItemInfo> = items
             .candidates_near(player.x, player.z, PICKUP_REACH)
-            .copied()
+            .cloned()
             .collect();
 
-        for (eid, ix, iy, iz, item_id, count, metadata) in nearby {
+        for (eid, ix, iy, iz, item_id, count, metadata, nbt) in nearby {
             if !player_bb.intersects(player.x, player.y, player.z, &item_bb, ix, iy, iz) {
                 continue;
             }
@@ -209,7 +209,7 @@ async fn tick_item_pickup(
                 continue;
             }
 
-            let outcome = state.inventory.add_item(item_id, count, metadata);
+            let outcome = state.inventory.add_stack(item_id, count, metadata, nbt);
             if outcome.touched.is_empty() {
                 continue;
             }

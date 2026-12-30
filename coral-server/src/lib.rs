@@ -5,6 +5,7 @@ pub mod brewing;
 pub mod bungee;
 pub mod crafting;
 pub mod data_watcher;
+pub mod decorations;
 pub mod effects;
 pub mod enchantment;
 pub mod entity_sync;

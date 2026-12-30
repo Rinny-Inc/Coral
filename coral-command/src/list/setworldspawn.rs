@@ -23,7 +23,7 @@ pub async fn command(
             let world_dir = world_dir.clone();
             async move {
                 if !ctx.is_op {
-                    return CommandResult::Error("No permission.".to_string());
+                    return CommandResult::NoPermission;
                 }
                 let (x, y, z, yaw, pitch) = if ctx.args.len() >= 4 {
                     let parse = |s: &str| s.parse::<f64>().ok();

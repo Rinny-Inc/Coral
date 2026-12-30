@@ -276,6 +276,16 @@ impl Inventory {
     }
 
     pub fn add_item(&mut self, item_id: i16, count: u8, metadata: i16) -> AddOutcome {
+        self.add_stack(item_id, count, metadata, None)
+    }
+
+    pub fn add_stack(
+        &mut self,
+        item_id: i16,
+        count: u8,
+        metadata: i16,
+        nbt: Option<NbtTag>,
+    ) -> AddOutcome {
         let mut remaining = count;
         let mut touched = Vec::new();
 
@@ -287,6 +297,7 @@ impl Inventory {
             if let Some(s) = slot
                 && s.item_id == item_id
                 && s.metadata == metadata
+                && s.nbt == nbt
                 && s.count < 64
             {
                 let moved = (64 - s.count).min(remaining);
@@ -307,7 +318,7 @@ impl Inventory {
                     count: placed,
                     metadata,
                     durability: 0,
-                    nbt: None,
+                    nbt: nbt.clone(),
                 });
                 remaining -= placed;
                 touched.push((Self::internal_to_packet(i), i));
@@ -889,5 +900,65 @@ mod open_window_tests {
             )),
             5
         );
+    }
+}
+
+#[cfg(test)]
+mod add_stack_tests {
+    use super::*;
+
+    fn ench(level: i16) -> Option<NbtTag> {
+        Some(NbtTag::Compound(vec![(
+            "ench".to_string(),
+            NbtTag::List(
+                10,
+                vec![NbtTag::Compound(vec![
+                    ("id".to_string(), NbtTag::Short(16)),
+                    ("lvl".to_string(), NbtTag::Short(level)),
+                ])],
+            ),
+        )]))
+    }
+
+    #[test]
+    fn a_picked_up_stack_keeps_its_tag() {
+        let mut inv = Inventory::default();
+        inv.add_stack(276, 1, 0, ench(5));
+
+        let held = inv
+            .slots
+            .iter()
+            .flatten()
+            .next()
+            .expect("it went somewhere");
+        assert_eq!(held.item_id, 276);
+        assert_eq!(held.nbt, ench(5), "Sharpness V came along");
+    }
+
+    #[test]
+    fn tags_that_differ_do_not_merge() {
+        let mut inv = Inventory::default();
+        inv.add_stack(403, 10, 0, None);
+        inv.add_stack(403, 10, 0, ench(5));
+        inv.add_stack(403, 10, 0, ench(4));
+
+        let stacks: Vec<_> = inv.slots.iter().flatten().collect();
+        assert_eq!(stacks.len(), 3, "three different items, three slots");
+        assert_eq!(
+            stacks.iter().filter(|s| s.nbt.is_none()).count(),
+            1,
+            "the plain ones stayed plain"
+        );
+    }
+
+    #[test]
+    fn identical_tags_still_merge() {
+        let mut inv = Inventory::default();
+        inv.add_stack(403, 3, 0, ench(5));
+        inv.add_stack(403, 4, 0, ench(5));
+
+        let stacks: Vec<_> = inv.slots.iter().flatten().collect();
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].count, 7);
     }
 }

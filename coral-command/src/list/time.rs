@@ -17,7 +17,7 @@ pub fn command(world_time: Arc<AtomicI64>) -> Command {
             let world_time = world_time.clone();
             async move {
                 if !ctx.is_op {
-                    return CommandResult::Error("No permission.".to_string());
+                    return CommandResult::NoPermission;
                 }
                 let Some(sub) = ctx.arg(1) else {
                     return CommandResult::Error(

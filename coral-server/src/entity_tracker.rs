@@ -214,7 +214,7 @@ mod tests {
                 let z = (xorshift(&mut seed) % 2000) as f64 - 1000.0;
 
                 tracker.track(TrackedEntity::item(eid, x, 64.0, z, 64.0));
-                items.insert((eid, x, 64.0, z, 1, 1, 0));
+                items.insert((eid, x, 64.0, z, 1, 1, 0, None));
                 live.push(eid);
             } else if roll < 85 {
                 let idx = (xorshift(&mut seed) as usize) % live.len();

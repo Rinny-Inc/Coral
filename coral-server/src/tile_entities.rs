@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use coral_protocol::packets::play::entity::TileEntity;
+use coral_types::nbt::NbtTag;
+use coral_world::{anvil::tile_entity_to_nbt, world::World};
+use tokio::sync::RwLock;
 
 pub type TilePos = (i32, i32, i32);
 
@@ -153,6 +156,42 @@ impl TileEntityStore {
     pub fn dirty_chunks(&self) -> impl Iterator<Item = (i32, i32)> {
         self.dirty.iter().copied()
     }
+}
+
+pub fn nbt_by_chunk(
+    store: &TileEntityStore,
+    wanted: &HashSet<(i32, i32)>,
+) -> HashMap<(i32, i32), Vec<NbtTag>> {
+    store
+        .chunks()
+        .filter(|(chunk, _)| wanted.contains(chunk))
+        .map(|(chunk, tiles)| {
+            let nbt = tiles
+                .iter()
+                .filter_map(|((x, y, z), tile)| tile_entity_to_nbt(*x, *y, *z, tile))
+                .collect();
+            (*chunk, nbt)
+        })
+        .collect()
+}
+
+pub async fn prepare_save(
+    world: &World,
+    tile_entities: &RwLock<TileEntityStore>,
+) -> HashMap<(i32, i32), Vec<NbtTag>> {
+    let mut wanted: HashSet<(i32, i32)> = world.blocks.dirty_chunks.read().await.clone();
+
+    let (by_chunk, changed) = {
+        let mut all_tiles = tile_entities.write().await;
+        let changed = all_tiles.take_dirty();
+        wanted.extend(changed.iter().copied());
+        let by_chunk = nbt_by_chunk(&all_tiles, &wanted);
+        (by_chunk, changed)
+    };
+    for (cx, cz) in changed {
+        world.blocks.mark_chunk_dirty(cx, cz).await;
+    }
+    by_chunk
 }
 
 #[cfg(test)]

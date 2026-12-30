@@ -75,11 +75,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let restart_tx = Arc::new(channel::<PathBuf>(1).0);
-    tokio::spawn(coral::updater::run(
-        config.updater.clone(),
-        restart_tx.clone(),
-    ));
+    let stop_tx = Arc::new(channel::<Option<PathBuf>>(1).0);
+    tokio::spawn(coral::updater::run(config.updater.clone(), stop_tx.clone()));
 
     let resource_monitor = Arc::new(ResourceMonitor::new());
 
@@ -146,8 +143,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &resource_monitor,
         &ctx.spawn_point,
         &ctx.world_dir,
-        &ctx.world.time,
-        &ctx.world.difficulty,
+        &ctx.world,
+        &ctx.tile_entities,
     )
     .await;
 
@@ -202,7 +199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tasks::spawn_console_task(ctx.dispatcher.clone(), ctx.channels.chat_tx.clone());
     tasks::spawn_shutdown_task(
         ctx.channels.shutdown_tx.clone(),
-        restart_tx,
+        ctx.channels.stop_tx.clone(),
         ctx.channels.chat_tx.clone(),
         Duration::from_secs(config.updater.restart_grace_seconds),
         coral::updater::plan_restart(&config.updater.restart_command),

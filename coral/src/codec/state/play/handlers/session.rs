@@ -135,7 +135,7 @@ pub(in crate::codec::state::play) async fn close_window(
     close_tile_entity_window(
         state,
         ctx.tile_entities,
-        &ctx.channels.chest_anim_tx,
+        &ctx.channels.block_action_tx,
         &ctx.channels.sound_tx,
     )
     .await;

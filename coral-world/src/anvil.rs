@@ -170,6 +170,28 @@ pub fn tile_entity_to_nbt(x: i32, y: i32, z: i32, tile: &TileEntity) -> Option<N
                 NbtTag::String(format!(r#"{{"text":"{}"}}"#, escape_json(&lines[3]))),
             ),
         ])),
+        TileEntity::FlowerPot { item_id, metadata } => Some(NbtTag::Compound(vec![
+            ("id".to_string(), NbtTag::String("FlowerPot".to_string())),
+            ("x".to_string(), NbtTag::Int(x)),
+            ("y".to_string(), NbtTag::Int(y)),
+            ("z".to_string(), NbtTag::Int(z)),
+            ("Item".to_string(), NbtTag::Int(*item_id as i32)),
+            ("Data".to_string(), NbtTag::Int(*metadata as i32)),
+        ])),
+        TileEntity::NoteBlock { note } => Some(NbtTag::Compound(vec![
+            ("id".to_string(), NbtTag::String("Music".to_string())),
+            ("x".to_string(), NbtTag::Int(x)),
+            ("y".to_string(), NbtTag::Int(y)),
+            ("z".to_string(), NbtTag::Int(z)),
+            ("note".to_string(), NbtTag::Byte(*note as i8)),
+        ])),
+        TileEntity::Jukebox { record_id } => Some(NbtTag::Compound(vec![
+            ("id".to_string(), NbtTag::String("RecordPlayer".to_string())),
+            ("x".to_string(), NbtTag::Int(x)),
+            ("y".to_string(), NbtTag::Int(y)),
+            ("z".to_string(), NbtTag::Int(z)),
+            ("Record".to_string(), NbtTag::Int(*record_id as i32)),
+        ])),
         TileEntity::EnderChest { .. } => Some(NbtTag::Compound(vec![
             ("id".to_string(), NbtTag::String("EnderChest".to_string())),
             ("x".to_string(), NbtTag::Int(x)),
@@ -321,6 +343,33 @@ pub fn parse_tile_entity(raw: &RawTileEntity) -> Option<TileEntity> {
                 ],
             })
         }
+        "FlowerPot" => Some(TileEntity::FlowerPot {
+            item_id: raw
+                .compound
+                .get("Item")
+                .and_then(|t| t.as_i32())
+                .unwrap_or(0) as i16,
+            metadata: raw
+                .compound
+                .get("Data")
+                .and_then(|t| t.as_i32())
+                .unwrap_or(0) as i16,
+        }),
+        "Music" => Some(TileEntity::NoteBlock {
+            note: raw
+                .compound
+                .get("note")
+                .and_then(|t| t.as_i8())
+                .unwrap_or(0)
+                .clamp(0, 24) as u8,
+        }),
+        "RecordPlayer" => Some(TileEntity::Jukebox {
+            record_id: raw
+                .compound
+                .get("Record")
+                .and_then(|t| t.as_i32())
+                .unwrap_or(0) as i16,
+        }),
         "EnderChest" => Some(TileEntity::EnderChest { viewers: 0 }),
         "Chest" => {
             let items = read_items(raw.compound.get("Items").and_then(|t| t.as_list()), 27);

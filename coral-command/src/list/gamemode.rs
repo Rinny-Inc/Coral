@@ -22,7 +22,7 @@ pub fn command(
             let tx = gm_tx.clone();
             async move {
                 if !ctx.is_op {
-                    return CommandResult::Error("No permission.".to_string());
+                    return CommandResult::NoPermission;
                 }
                 let Some(mode_arg) = ctx.arg(1) else {
                     return CommandResult::Error("Usage: /gamemode <mode> [player]".to_string());

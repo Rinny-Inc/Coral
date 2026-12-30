@@ -21,7 +21,7 @@ pub fn command(
             let tx = teleport_tx.clone();
             async move {
                 if !ctx.is_op {
-                    return CommandResult::Error("No permission.".to_string());
+                    return CommandResult::NoPermission;
                 }
                 let players = registry.get_all().await;
 

@@ -26,8 +26,9 @@ impl CommandContext {
 pub enum CommandResult {
     Success(String),
     Broadcast(String),
+    Unknown,
+    NoPermission,
     Error(String),
-    None,
 }
 
 pub struct Command {
@@ -72,7 +73,7 @@ impl CommandDispatcher {
         let commands = self.commands.read().await;
         match commands.get(&name) {
             Some(cmd) => (cmd.handler)(ctx).await,
-            None => CommandResult::Error("Unknown command!".to_string()),
+            None => CommandResult::NoPermission,
         }
     }
 
@@ -110,7 +111,7 @@ mod permission_tests {
     }
 
     fn denied(result: &CommandResult) -> bool {
-        matches!(result, CommandResult::Error(m) if m == "No permission.")
+        matches!(result, CommandResult::NoPermission)
     }
 
     #[tokio::test]

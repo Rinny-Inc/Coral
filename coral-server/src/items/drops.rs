@@ -134,6 +134,7 @@ pub fn block_drop(block_id: u8, metadata: u8) -> Option<(i16, u8, i16)> {
         blocks::RED_SANDSTONE => Some((items::RED_SANDSTONE, 1, meta)),
         blocks::RED_SANDSTONE_STAIRS => Some((items::RED_SANDSTONE, 1, 0)), // red sandstone stairs -> red sandstone
         blocks::ENDER_CHEST => Some((items::OBSIDIAN, 8, 0)),
+        blocks::FLOWER_POT => Some((items::FLOWER_POT, 1, 0)),
         _ => Some((block_id as i16, 1, meta)), // default: drop self with metadata
     }
 }
@@ -243,7 +244,7 @@ mod tests {
     use super::*;
 
     fn item(eid: i32, x: f64, z: f64) -> ItemInfo {
-        (eid, x, 64.0, z, 1, 1, 0)
+        (eid, x, 64.0, z, 1, 1, 0, None)
     }
 
     fn eids_near(items: &DroppedItems, x: f64, z: f64, radius: f64) -> Vec<i32> {
@@ -351,7 +352,7 @@ mod tests {
     #[test]
     fn a_partial_pickup_leaves_the_item_where_it_was() {
         let mut items = DroppedItems::new();
-        items.insert((1, 8.0, 64.0, 8.0, 264, 10, 0));
+        items.insert((1, 8.0, 64.0, 8.0, 264, 10, 0, None));
 
         items.set_count(1, 3);
 
@@ -390,7 +391,7 @@ mod tests {
         let mut all = Vec::new();
         for eid in 0..400 {
             let info = item(eid, next(), next());
-            all.push(info);
+            all.push(info.clone());
             items.insert(info);
         }
         // and take a few back out again
@@ -442,7 +443,7 @@ mod pickup_reach_tests {
     #[test]
     fn the_query_reaches_the_neighbouring_chunk_from_a_border() {
         let mut items = DroppedItems::new();
-        items.insert((1, -0.1, 64.0, 8.0, 1, 1, 0));
+        items.insert((1, -0.1, 64.0, 8.0, 1, 1, 0, None));
 
         let found: Vec<i32> = items.candidates_near(0.1, 8.0, 2.0).map(|i| i.0).collect();
         assert_eq!(found, vec![1], "missed an item just over the chunk line");
@@ -455,7 +456,7 @@ mod set_position_tests {
 
     fn store() -> DroppedItems {
         let mut items = DroppedItems::new();
-        items.insert((7, 0.5, 64.0, 0.5, 4, 1, 0));
+        items.insert((7, 0.5, 64.0, 0.5, 4, 1, 0, None));
         items
     }
 
