@@ -866,6 +866,21 @@ pub async fn try_with_block(
             }
             false
         }
+        blocks::BEACON => {
+            if !(state.is_sneaking && place.held_item_id > 0) {
+                return open_tile_entity_window(
+                    framed,
+                    state,
+                    (place.x, place.y as i32, place.z),
+                    clicked.id,
+                    tile_entities,
+                    &channels.block_action_tx,
+                    &channels.sound_tx,
+                )
+                .await;
+            }
+            false
+        }
         blocks::CHEST | blocks::TRAPPED_CHEST | blocks::ENDER_CHEST => {
             if !(state.is_sneaking && place.held_item_id > 0) {
                 return open_tile_entity_window(

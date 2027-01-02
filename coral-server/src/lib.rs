@@ -1,5 +1,6 @@
 pub mod anvil;
 pub mod banlist;
+pub mod beacon;
 pub mod bounding_box;
 pub mod brewing;
 pub mod bungee;

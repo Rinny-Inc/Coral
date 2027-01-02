@@ -11,10 +11,11 @@ use coral_command::{
 };
 use coral_protocol::packets::play::{
     chat::builder::{ChatBuilder, ChatColor},
-    entity::{EntityMetadata, MetadataValue, TileEntity},
+    entity::{EntityMetadata, MetadataValue, TileEntity, block_entity_action},
     inventory::ItemStack,
 };
 use coral_server::{
+    beacon,
     bounding_box::EntityBounds,
     brewing::{brew_result, worth_brewing},
     effects::EffectKind,
@@ -2072,6 +2073,97 @@ pub fn spawn_item_physics_task(
                         if let Some(item) = moving.remove(&eid) {
                             channels.item_rest_tx.send((eid, item.x, item.y, item.z)).ok();
                         }
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn spawn_beacon_task(
+    world: Arc<World>,
+    tile_entities: Arc<RwLock<TileEntityStore>>,
+    player_registry: Arc<PlayerRegistry>,
+    channels: Channels,
+) {
+    tokio::spawn(async move {
+        let mut interval = interval(Duration::from_ticks(beacon::APPLY_INTERVAL_TICKS as u64));
+        loop {
+            interval.tick().await;
+
+            let beacons: Vec<(i32, i32, i32, u8, u8)> = {
+                let store = tile_entities.read().await;
+                store
+                    .chunks()
+                    .flat_map(|(_, tiles)| tiles.iter())
+                    .filter_map(|(pos, tile)| match tile {
+                        TileEntity::Beacon {
+                            primary, secondary, ..
+                        } => Some((pos.0, pos.1, pos.2, *primary, *secondary)),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            if beacons.is_empty() {
+                continue;
+            }
+            let players = player_registry.get_all().await;
+
+            for (bx, by, bz, primary, secondary) in beacons {
+                let mut solid: HashMap<(i32, i32, i32), bool> = HashMap::new();
+                for layer in 1..=beacon::MAX_LEVELS as i32 {
+                    let y = by - layer;
+                    if y < 0 {
+                        break;
+                    }
+                    for dx in -layer..=layer {
+                        for dz in -layer..=layer {
+                            let block = world.get(bx + dx, y as u8, bz + dz).await;
+                            solid.insert((bx + dx, y, bz + dz), beacon::is_pyramid_block(block.id));
+                        }
+                    }
+                }
+                let levels = beacon::pyramid_levels(bx, by, bz, |x, y, z| {
+                    solid.get(&(x, y, z)).copied().unwrap_or(false)
+                });
+
+                let changed = {
+                    let mut store = tile_entities.write().await;
+                    match store.get_mut(&(bx, by, bz)) {
+                        Some(TileEntity::Beacon { levels: stored, .. }) if *stored != levels => {
+                            *stored = levels;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed && let Some(tile) = tile_entities.read().await.get(&(bx, by, bz)) {
+                    channels
+                        .block_entity_tx
+                        .send((bx, by, bz, block_entity_action::BEACON, tile.clone()))
+                        .ok();
+                }
+                let granted = beacon::applied(
+                    levels,
+                    EffectKind::from_id(primary),
+                    EffectKind::from_id(secondary),
+                );
+                if granted.is_empty() {
+                    continue;
+                }
+
+                let range = beacon::range(levels);
+                let duration = beacon::duration_ticks(levels);
+                for player in &players {
+                    if (player.x - bx as f64).abs() > range || (player.z - bz as f64).abs() > range
+                    {
+                        continue;
+                    }
+                    for (effect, amplifier) in &granted {
+                        channels
+                            .splash_effect_tx
+                            .send((player.uuid, effect.id(), *amplifier, duration))
+                            .ok();
                     }
                 }
             }

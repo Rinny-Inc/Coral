@@ -2,7 +2,7 @@ use coral_protocol::packets::play::{
     entity::TileEntity,
     inventory::{ClickWindow, ItemStack, Slot, WindowType},
 };
-use coral_server::{brewing::is_ingredient, smelting::fuel_burn_ticks};
+use coral_server::{beacon, brewing::is_ingredient, smelting::fuel_burn_ticks};
 use coral_types::ids::items;
 
 use crate::codec::{
@@ -43,6 +43,7 @@ impl TileEntityWindow for TileEntity {
                 | TileEntity::EnderChest { .. }
                 | TileEntity::Furnace { .. }
                 | TileEntity::Brewing { .. }
+                | TileEntity::Beacon { .. }
         )
     }
 
@@ -72,7 +73,11 @@ impl TileEntityWindow for TileEntity {
                     window_type_ctor: |window_id, pos| WindowType::Chest { window_id, pos },
                     slot_count: ENDER_CHEST_SLOTS as u8,
                     title: "Ender Chest",
-                    container_slots: state.ender_items.iter().map(slot_tuple).collect(),
+                    container_slots: state
+                        .ender_items
+                        .iter()
+                        .map(|item| Slot::from(item.as_ref()))
+                        .collect(),
                 })
             }
             TileEntity::Brewing {
@@ -85,7 +90,7 @@ impl TileEntityWindow for TileEntity {
                 let container_slots = bottles
                     .iter()
                     .chain(std::iter::once(&*ingredient))
-                    .map(slot_tuple)
+                    .map(|item| Slot::from(item.as_ref()))
                     .collect();
 
                 Some(WindowOpenData {
@@ -93,6 +98,17 @@ impl TileEntityWindow for TileEntity {
                     slot_count: 4,
                     title: "Brewing Stand",
                     container_slots,
+                })
+            }
+            TileEntity::Beacon {
+                payment, viewers, ..
+            } => {
+                *viewers += 1;
+                Some(WindowOpenData {
+                    window_type_ctor: |window_id, pos| WindowType::Beacon { window_id, pos },
+                    slot_count: 1,
+                    title: "Beacon",
+                    container_slots: vec![Slot::from(payment.as_ref())],
                 })
             }
             TileEntity::Furnace {
@@ -103,7 +119,11 @@ impl TileEntityWindow for TileEntity {
                 ..
             } => {
                 *viewers += 1;
-                let container_slots = vec![slot_tuple(input), slot_tuple(fuel), slot_tuple(output)];
+                let container_slots = vec![
+                    Slot::from(input.as_ref()),
+                    Slot::from(fuel.as_ref()),
+                    Slot::from(output.as_ref()),
+                ];
                 Some(WindowOpenData {
                     window_type_ctor: |window_id, pos| WindowType::Furnace { window_id, pos },
                     slot_count: 3,
@@ -117,13 +137,16 @@ impl TileEntityWindow for TileEntity {
 
     async fn click(&mut self, state: &mut PlayerState, click: &ClickWindow) -> Option<Vec<Slot>> {
         match self {
-            super::TileEntity::Chest { items, .. } => chest_click(items, state, click).await,
+            super::TileEntity::Chest { items, .. } => {
+                container_click(items, chest_slot, state, click).await
+            }
             TileEntity::EnderChest { .. } => {
                 let mut items = std::mem::take(&mut state.ender_items);
-                let slots = chest_click(&mut items, state, click).await;
+                let slots = container_click(&mut items, chest_slot, state, click).await;
                 state.ender_items = items;
                 slots
             }
+            TileEntity::Beacon { payment, .. } => beacon_click(payment, state, click).await,
             TileEntity::Brewing {
                 bottles,
                 ingredient,
@@ -134,7 +157,7 @@ impl TileEntityWindow for TileEntity {
                     bottles
                         .iter()
                         .chain(std::iter::once(ingredient))
-                        .map(slot_tuple)
+                        .map(|item| Slot::from(item.as_ref()))
                         .collect::<Vec<Slot>>()
                 };
 
@@ -276,9 +299,9 @@ impl TileEntityWindow for TileEntity {
                                 state.cursor_item = new_cursor;
                                 *output = new_output;
                                 return Some(vec![
-                                    slot_tuple(input),
-                                    slot_tuple(fuel),
-                                    slot_tuple(output),
+                                    Slot::from(input.as_ref()),
+                                    Slot::from(fuel.as_ref()),
+                                    Slot::from(output.as_ref()),
                                 ]);
                             }
                             _ => {}
@@ -321,9 +344,9 @@ impl TileEntityWindow for TileEntity {
                 }
 
                 Some(vec![
-                    slot_tuple(input),
-                    slot_tuple(fuel),
-                    slot_tuple(output),
+                    Slot::from(input.as_ref()),
+                    Slot::from(fuel.as_ref()),
+                    Slot::from(output.as_ref()),
                 ])
             }
             _ => None,
@@ -335,7 +358,8 @@ impl TileEntityWindow for TileEntity {
             TileEntity::Chest { viewers, .. }
             | TileEntity::EnderChest { viewers }
             | TileEntity::Brewing { viewers, .. }
-            | TileEntity::Furnace { viewers, .. } => {
+            | TileEntity::Furnace { viewers, .. }
+            | TileEntity::Beacon { viewers, .. } => {
                 *viewers = viewers.saturating_sub(1);
                 *viewers
             }
@@ -344,13 +368,30 @@ impl TileEntityWindow for TileEntity {
     }
 }
 
-async fn chest_click(
-    items: &mut [Option<ItemStack>],
+async fn beacon_click(
+    payment: &mut Option<ItemStack>,
     state: &mut PlayerState,
     click: &ClickWindow,
 ) -> Option<Vec<Slot>> {
-    let resolve = chest_slot;
+    if click.slot == 0
+        && let Some(cursor) = &state.cursor_item
+        && !beacon::is_payment(cursor.item_id)
+    {
+        return None;
+    }
+    let mut one = [payment.take()];
+    let slots = container_click(&mut one, |slot| container_slot(1, slot), state, click).await;
+    let [back] = one;
+    *payment = back;
+    slots
+}
 
+async fn container_click(
+    items: &mut [Option<ItemStack>],
+    resolve: impl Fn(i16) -> Option<(bool, usize)> + Copy,
+    state: &mut PlayerState,
+    click: &ClickWindow,
+) -> Option<Vec<Slot>> {
     match click.mode {
         5 => {
             match drag_paint(
@@ -443,10 +484,6 @@ async fn chest_click(
     )
 }
 
-pub fn slot_tuple(item: &Option<ItemStack>) -> Slot {
-    Slot::from(item.as_ref())
-}
-
 fn insert_into_inventory(
     inv: &mut coral_protocol::packets::play::inventory::Inventory,
     mut stack: ItemStack,
@@ -523,11 +560,22 @@ fn take_from_output(
     }
 }
 
-fn chest_slot(slot: i16) -> Option<(bool, usize)> {
-    if slots::is_container_slot(27, slot) {
+fn container_slot(container: i16, slot: i16) -> Option<(bool, usize)> {
+    if (0..container).contains(&slot) {
         return Some((true, slot as usize));
     }
-    slots::inventory_index(27, slot).map(|index| (false, index))
+    let hotbar = container + 27;
+    if (container..hotbar).contains(&slot) {
+        return Some((false, (slot - container + 9) as usize));
+    }
+    if (hotbar..hotbar + 9).contains(&slot) {
+        return Some((false, (slot - hotbar) as usize));
+    }
+    None
+}
+
+fn chest_slot(slot: i16) -> Option<(bool, usize)> {
+    container_slot(27, slot)
 }
 
 fn is_bottle(item_id: i16) -> bool {

@@ -2,10 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use coral_config::Config;
 use coral_protocol::packets::play::{
-    chat::builder::ChatBuilder,
-    entity::MetadataValue,
-    game::UpdateHealth,
-    inventory::{Inventory, SetSlot},
+    chat::builder::ChatBuilder, entity::MetadataValue, game::UpdateHealth, inventory::Inventory,
 };
 use coral_server::{
     bounding_box::EntityBounds,
@@ -29,7 +26,7 @@ use crate::{
     BreakAnimation, Channels, EquipmentUpdate, ItemInfo, ItemPickup, SoundEffect,
     codec::{
         Codec, PlayerState, send_packet,
-        state::play::{apply_potion_effect, remove_effect},
+        state::play::{apply_potion_effect, remove_effect, windows},
     },
 };
 
@@ -184,7 +181,7 @@ async fn tick_item_pickup(
     let item_bb = EntityBounds::item();
 
     let mut picked_up: Vec<i32> = vec![];
-    let mut to_send: Vec<(i16, i16, u8, i16)> = vec![];
+    let mut to_send: Vec<(i16, usize)> = vec![];
     let mut held_item_changed: Option<i16> = None;
 
     {
@@ -221,12 +218,7 @@ async fn tick_item_pickup(
                 items.set_count(eid, outcome.leftover);
             }
             for (packet_slot, internal_idx) in &outcome.touched {
-                let actual_count = state.inventory.slots[*internal_idx]
-                    .as_ref()
-                    .map(|s| s.count)
-                    .unwrap_or(0);
-
-                to_send.push((*packet_slot, item_id, actual_count, metadata));
+                to_send.push((*packet_slot, *internal_idx));
 
                 if *internal_idx == state.held_slot as usize {
                     held_item_changed = Some(item_id);
@@ -247,19 +239,9 @@ async fn tick_item_pickup(
         return;
     }
 
-    for (slot, item_id, count, metadata) in to_send {
-        send_packet(
-            framed,
-            SetSlot {
-                window_id: 0,
-                slot,
-                item_id,
-                count,
-                metadata,
-                nbt: None,
-            },
-        )
-        .await;
+    for (slot, internal) in to_send {
+        let item = state.inventory.slots.get(internal).and_then(|s| s.as_ref());
+        windows::slots::send_slot_ref(framed, 0, slot, item).await;
     }
     if let Some(item_id) = held_item_changed {
         state.held_item = item_registry.resolve(item_id);
@@ -288,7 +270,7 @@ async fn tick_arrow_pickup(
     let in_creative = state.gamemode == GameMode::Creative;
 
     let mut taken: Vec<(i32, f64, f64, f64)> = vec![];
-    let mut to_send: Vec<(i16, i16, u8, i16)> = vec![];
+    let mut to_send: Vec<(i16, usize)> = vec![];
 
     {
         let mut list = projectiles.write().await;
@@ -321,11 +303,7 @@ async fn tick_arrow_pickup(
                 return true;
             }
             for (packet_slot, internal_idx) in &outcome.touched {
-                let count = state.inventory.slots[*internal_idx]
-                    .as_ref()
-                    .map(|s| s.count)
-                    .unwrap_or(0);
-                to_send.push((*packet_slot, items::ARROW, count, 0));
+                to_send.push((*packet_slot, *internal_idx));
             }
             taken.push((proj.entity_id, proj.x, proj.y, proj.z));
             false
@@ -335,19 +313,9 @@ async fn tick_arrow_pickup(
         return;
     }
 
-    for (slot, item_id, count, metadata) in to_send {
-        send_packet(
-            framed,
-            SetSlot {
-                window_id: 0,
-                slot,
-                item_id,
-                count,
-                metadata,
-                nbt: None,
-            },
-        )
-        .await;
+    for (slot, internal) in to_send {
+        let item = state.inventory.slots.get(internal).and_then(|s| s.as_ref());
+        windows::slots::send_slot_ref(framed, 0, slot, item).await;
     }
 
     let ids: Vec<i32> = taken.iter().map(|(eid, ..)| *eid).collect();

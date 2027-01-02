@@ -29,7 +29,7 @@ use coral_protocol::packets::play::{
     },
     inventory::{
         ClickWindow, CloseWindow, ConfirmTransaction, CreativeInventoryAction, EnchantItem,
-        Inventory, ItemStack, SetSlot, WindowItems, WindowProperty, WindowType,
+        Inventory, ItemStack, Slot, WindowItems, WindowProperty, WindowType,
     },
     keepalive::KeepAlive,
     mob::SpawnMob,
@@ -81,7 +81,6 @@ use crate::{
         state::play::{
             handlers::{chat, entity, inventory},
             windows::close_tile_entity_window,
-            windows::tile_entity::slot_tuple,
         },
     },
 };
@@ -94,7 +93,7 @@ mod interact;
 mod inventory_click;
 pub mod open_slots;
 mod ticking;
-mod windows;
+pub mod windows;
 
 /// How often does the server probes a connection
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -426,7 +425,7 @@ pub async fn play(
 
                         if packet.is::<PluginMessage>() {
                             let plugin = decode_or_disconnect!(packet, PluginMessage);
-                            flow!(session::plugin_message(plugin, framed, state, &item_registry).await);
+                            flow!(session::plugin_message(plugin, framed, state, &item_registry, &ctx).await);
                         }
 
                         tracing::warn!("Unhandled packet: {:?}", packet);
@@ -697,13 +696,13 @@ pub async fn play(
                         send_packet(framed, WindowProperty { window_id, property: 2, value: *cook_ticks }).await;
                         send_packet(framed, WindowProperty { window_id, property: 3, value: 200 }).await;
 
-                        let slots = vec![slot_tuple(input), slot_tuple(fuel), slot_tuple(output)];
+                        let slots = vec![Slot::from(input.as_ref()), Slot::from(fuel.as_ref()), Slot::from(output.as_ref())];
                         let mut all_slots = slots;
                         for item in state.inventory.slots.iter().take(36).skip(9) {
-                            all_slots.push(slot_tuple(item));
+                            all_slots.push(Slot::from(item.as_ref()));
                         }
                         for item in state.inventory.slots.iter().take(9) {
-                            all_slots.push(slot_tuple(item));
+                            all_slots.push(Slot::from(item.as_ref()));
                         }
                         send_packet(framed, WindowItems { window_id, slots: all_slots }).await;
                     }
@@ -1159,18 +1158,7 @@ pub async fn play(
                 if armor_wear > 0 {
                     let worn = state.damage_armor(armor_wear, &item_registry);
                     for (idx, _) in &worn {
-                        let packet_slot = (idx - Inventory::ARMOR_HELMET + 5) as i16;
-                        let (item_id, count, metadata, nbt) = state.inventory.slots[*idx].as_ref().map_or((-1, 0, 0, None), |s| {
-                            (s.item_id, s.count, s.metadata, s.nbt.clone())
-                        });
-                        send_packet(framed, SetSlot {
-                            window_id: 0,
-                            slot: packet_slot,
-                            item_id,
-                            count,
-                            metadata,
-                            nbt,
-                        }).await;
+                        windows::slots::send_slot_ref(framed, 0, Inventory::internal_to_packet(*idx), state.inventory.slots[*idx].as_ref()).await;
                     }
                     if worn.iter().any(|(_, broke)| *broke) {
                         state.sync_armor(&player_registry, &channels.equip_tx).await;

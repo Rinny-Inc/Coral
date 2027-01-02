@@ -535,6 +535,13 @@ pub enum TileEntity {
         items: Vec<Option<ItemStack>>,
         viewers: u8,
     },
+    Beacon {
+        levels: u8,
+        primary: u8,
+        secondary: u8,
+        payment: Option<ItemStack>,
+        viewers: u8,
+    },
     FlowerPot {
         item_id: i16,
         metadata: i16,
@@ -602,6 +609,7 @@ impl TileEntity {
                 durability: 0,
                 nbt: None,
             }],
+            TileEntity::Beacon { payment, .. } => payment.iter().cloned().collect(),
             TileEntity::EnderChest { .. }
             | TileEntity::FlowerPot { .. }
             | TileEntity::NoteBlock { .. }

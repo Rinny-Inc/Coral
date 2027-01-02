@@ -8,6 +8,9 @@ pub const PLAYER_PREFIX: i16 = 9;
 pub const MAIN_ROWS: i16 = 27;
 pub const HOTBAR: i16 = 9;
 
+pub const CURSOR_WINDOW: i8 = -1;
+pub const CURSOR_SLOT: i16 = -1;
+
 pub fn player_slot(container_slots: i16, slot: i16) -> Option<i16> {
     let last = container_slots + MAIN_ROWS + HOTBAR - 1;
     (container_slots..=last)
@@ -36,13 +39,25 @@ pub async fn send_slot(
     slot: i16,
     item: Option<ItemStack>,
 ) {
-    let (item_id, count, metadata, nbt) = item
-        .map(|s| (s.item_id, s.count, s.metadata, s.nbt))
-        .unwrap_or((-1, 0, 0, None));
+    send_slot_ref(framed, window_id as i8, slot, item.as_ref()).await;
+}
+
+pub async fn send_slot_ref(
+    framed: &mut Framed<TcpStream, Codec>,
+    window_id: i8,
+    slot: i16,
+    item: Option<&ItemStack>,
+) {
+    let Slot {
+        item_id,
+        count,
+        metadata,
+        nbt,
+    } = Slot::from(item);
     send_packet(
         framed,
         SetSlot {
-            window_id: window_id as i8,
+            window_id,
             slot,
             item_id,
             count,
@@ -51,6 +66,10 @@ pub async fn send_slot(
         },
     )
     .await;
+}
+
+pub async fn send_cursor(framed: &mut Framed<TcpStream, Codec>, item: Option<&ItemStack>) {
+    send_slot_ref(framed, CURSOR_WINDOW, CURSOR_SLOT, item).await;
 }
 
 pub fn inventory_slots(inventory: &Inventory, container_slots: i16) -> Vec<Slot> {

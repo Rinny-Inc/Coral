@@ -5,10 +5,10 @@ use coral_protocol::packets::play::{
     block::HeldItemChange,
     chat::builder::ChatBuilder,
     entity::{MetadataValue, TileEntity, UpdateSign},
-    inventory::Inventory,
+    inventory::{Inventory, WindowType},
     keepalive::KeepAlive,
 };
-use coral_server::items::ItemRegistry;
+use coral_server::{beacon, effects::EffectKind, items::ItemRegistry};
 use coral_types::ids::EMPTY_SLOT;
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
@@ -19,7 +19,7 @@ use crate::codec::{
         drop_item_in_world,
         handlers::{Flow, PlayCtx},
         open_slots,
-        windows::{anvil, close_tile_entity_window},
+        windows::{anvil, close_tile_entity_window, send_beacon_slot},
     },
 };
 
@@ -241,6 +241,7 @@ pub(in crate::codec::state::play) async fn plugin_message(
     framed: &mut Framed<TcpStream, Codec>,
     state: &mut PlayerState,
     item_registry: &Arc<ItemRegistry>,
+    ctx: &PlayCtx<'_>,
 ) -> Flow {
     if plugin.channel == "MC|Brand" {
         if let Ok(brand) = String::from_utf8(plugin.data) {
@@ -256,6 +257,60 @@ pub(in crate::codec::state::play) async fn plugin_message(
             .trim_matches('\0')
             .to_string();
         anvil::set_name(framed, state, item_registry, &name).await;
+        return Flow::Continue;
+    }
+    if plugin.channel == "MC|Beacon" {
+        set_beacon_effects(&plugin.data, framed, state, ctx).await;
     }
     Flow::Continue
+}
+
+async fn set_beacon_effects(
+    data: &[u8],
+    framed: &mut Framed<TcpStream, Codec>,
+    state: &mut PlayerState,
+    ctx: &PlayCtx<'_>,
+) {
+    if data.len() < 8 {
+        return;
+    }
+    let chosen_primary = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let chosen_secondary = i32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+
+    let Some(WindowType::Beacon { pos, .. }) = state.open_window else {
+        return;
+    };
+
+    let (primary, secondary) = (
+        EffectKind::from_id(chosen_primary as u8),
+        EffectKind::from_id(chosen_secondary as u8),
+    );
+    let Some(primary) = primary else {
+        return;
+    };
+    let mut store = ctx.tile_entities.write().await;
+    let Some(TileEntity::Beacon {
+        levels,
+        primary: stored_primary,
+        secondary: stored_secondary,
+        payment,
+        ..
+    }) = store.get_mut(&pos)
+    else {
+        return;
+    };
+
+    if !beacon::allows_primary(*levels, primary) {
+        return;
+    }
+    let secondary = secondary.filter(|s| beacon::allows_secondary(*levels, primary, *s));
+    if payment.is_none() {
+        return;
+    }
+    *payment = None;
+    *stored_primary = primary.id();
+    *stored_secondary = secondary.map(|s| s.id()).unwrap_or(0);
+    drop(store);
+
+    send_beacon_slot(framed, state).await;
 }

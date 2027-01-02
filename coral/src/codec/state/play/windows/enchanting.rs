@@ -247,6 +247,7 @@ pub async fn open_enchanting_window(
         ..Default::default()
     });
 
+    send_window_items(framed, state).await;
     refresh(framed, state, world, window_id).await;
     true
 }
@@ -432,15 +433,11 @@ pub async fn send_window_items(framed: &mut Framed<TcpStream, Codec>, state: &Pl
     let table = state.open_slots.enchanting();
 
     let mut slots = vec![
-        slot_of_item(table.and_then(|t| t.item.as_ref())),
-        slot_of_item(table.and_then(|t| t.lapis.as_ref())),
+        Slot::from(table.and_then(|t| t.item.as_ref())),
+        Slot::from(table.and_then(|t| t.lapis.as_ref())),
     ];
     slots.extend(slots::inventory_slots(&state.inventory, SLOT_COUNT as i16));
     send_packet(framed, WindowItems { window_id, slots }).await;
-}
-
-fn slot_of_item(item: Option<&ItemStack>) -> Slot {
-    item.map(Slot::from).unwrap_or(Slot::EMPTY)
 }
 
 pub fn remap_inventory_click(state: &PlayerState, click: ClickWindow) -> ClickWindow {

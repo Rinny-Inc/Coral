@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use coral_protocol::packets::play::{
     block::{DigStatus, HeldItemChange, PlayerBlockPlacement, PlayerDig},
+    entity::TileEntity,
     inventory::{Inventory, ItemStack},
 };
 use coral_server::{
@@ -785,6 +786,20 @@ pub(in crate::codec::state::play) async fn player_block_placement(
         .blocks
         .set(tx, ty as u8, tz, Block::new(block_id, block_meta))
         .await;
+
+    if block_id == blocks::BEACON {
+        ctx.tile_entities.write().await.get_or_insert(
+            (tx, ty, tz),
+            TileEntity::Beacon {
+                levels: 0,
+                primary: 0,
+                secondary: 0,
+                payment: None,
+                viewers: 0,
+            },
+        );
+    }
+
     queue_fluid_update(tx, ty, tz, ctx.fluid_queue).await;
     ctx.channels
         .sound_tx

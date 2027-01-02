@@ -3,9 +3,9 @@ use std::sync::Arc;
 use coral_protocol::packets::play::{
     chat::builder::ChatBuilder,
     entity::TileEntity,
-    inventory::{ClickWindow, OpenWindow, SetSlot, Slot, WindowItems, WindowType},
+    inventory::{ClickWindow, OpenWindow, SetSlot, Slot, WindowItems, WindowProperty, WindowType},
 };
-use coral_server::tile_entities::TileEntityStore;
+use coral_server::{beacon, tile_entities::TileEntityStore};
 use coral_types::{BlockActionEvent, ids::blocks};
 use tokio::{
     net::TcpStream,
@@ -30,6 +30,13 @@ fn blank_tile_entity(block_id: u8) -> Option<TileEntity> {
             viewers: 0,
         }),
         blocks::ENDER_CHEST => Some(TileEntity::EnderChest { viewers: 0 }),
+        blocks::BEACON => Some(TileEntity::Beacon {
+            levels: 0,
+            primary: 0,
+            secondary: 0,
+            payment: None,
+            viewers: 0,
+        }),
         blocks::FURNACE | blocks::LIT_FURNACE => Some(TileEntity::Furnace {
             input: None,
             fuel: None,
@@ -111,6 +118,30 @@ pub async fn open_tile_entity_window(
     send_packet(framed, WindowItems { window_id, slots }).await;
     state.open_window = Some(window_type);
 
+    if let Some(TileEntity::Beacon {
+        levels,
+        primary,
+        secondary,
+        ..
+    }) = tile_entities.read().await.get(&pos)
+    {
+        for (property, value) in [
+            (beacon::PROPERTY_LEVELS, *levels as i16),
+            (beacon::PROPERTY_PRIMARY, *primary as i16),
+            (beacon::PROPERTY_SECONDARY, *secondary as i16),
+        ] {
+            send_packet(
+                framed,
+                WindowProperty {
+                    window_id,
+                    property,
+                    value,
+                },
+            )
+            .await;
+        }
+    }
+
     let viewers = match tile_entities.read().await.get(&pos) {
         Some(TileEntity::Chest { viewers, .. } | TileEntity::EnderChest { viewers }) => {
             Some(*viewers)
@@ -153,6 +184,7 @@ pub async fn handle_tile_entity_click(
     let pos = match &open {
         WindowType::Chest { pos, .. }
         | WindowType::Furnace { pos, .. }
+        | WindowType::Beacon { pos, .. }
         | WindowType::Brewing { pos, .. } => *pos,
         _ => return false,
     };
@@ -192,19 +224,7 @@ pub async fn handle_tile_entity_click(
     )
     .await;
 
-    send_packet(
-        framed,
-        SetSlot {
-            window_id: -1,
-            slot: -1,
-            item_id: state.cursor_item.as_ref().map(|s| s.item_id).unwrap_or(-1),
-            count: state.cursor_item.as_ref().map(|s| s.count).unwrap_or(0),
-            metadata: state.cursor_item.as_ref().map(|s| s.metadata).unwrap_or(0),
-            nbt: None,
-        },
-    )
-    .await;
-
+    slots::send_cursor(framed, state.cursor_item.as_ref()).await;
     true
 }
 
@@ -219,20 +239,26 @@ pub async fn close_tile_entity_window(
     };
 
     let pos = match &open {
-        WindowType::Chest { pos, .. } => *pos,
+        WindowType::Chest { pos, .. }
+        | WindowType::Furnace { pos, .. }
+        | WindowType::Beacon { pos, .. } => *pos,
         _ => return,
     };
 
-    let (viewers, block_id) = {
+    let (viewers, lid) = {
         let mut storage = tile_entities.write().await;
         let Some(tile) = storage.get_mut(&pos) else {
             return;
         };
-        let block_id = match tile {
-            TileEntity::EnderChest { .. } => blocks::ENDER_CHEST,
-            _ => blocks::CHEST,
+        let lid = match tile {
+            TileEntity::EnderChest { .. } => Some(blocks::ENDER_CHEST),
+            TileEntity::Chest { .. } => Some(blocks::CHEST),
+            _ => None,
         };
-        (tile.close().await, block_id)
+        (tile.close().await, lid)
+    };
+    let Some(block_id) = lid else {
+        return;
     };
 
     block_action_tx
@@ -251,6 +277,24 @@ pub async fn close_tile_entity_window(
             ))
             .ok();
     }
+}
+
+pub async fn send_beacon_slot(framed: &mut Framed<TcpStream, Codec>, state: &PlayerState) {
+    let Some(window_id) = state.open_window.as_ref().map(|w| w.window_id()) else {
+        return;
+    };
+    send_packet(
+        framed,
+        SetSlot {
+            window_id: window_id as i8,
+            slot: 0,
+            item_id: -1,
+            count: 0,
+            metadata: 0,
+            nbt: None,
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]

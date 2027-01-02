@@ -148,6 +148,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await;
 
+    tasks::spawn_console_task(ctx.dispatcher.clone(), ctx.channels.chat_tx.clone());
+    tasks::spawn_shutdown_task(
+        ctx.channels.shutdown_tx.clone(),
+        ctx.channels.stop_tx.clone(),
+        ctx.channels.chat_tx.clone(),
+        Duration::from_secs(config.updater.restart_grace_seconds),
+        coral::updater::plan_restart(&config.updater.restart_command),
+        ctx.player_registry.clone(),
+        ctx.world.clone(),
+        ctx.world_dir.to_path_buf(),
+        ctx.tile_entities.clone(),
+    );
+
+    tasks::spawn_tick_task(ctx.channels.tick_tx.clone(), ctx.player_registry.clone());
+    tasks::spawn_world_time_task(
+        ctx.channels.time_tx.clone(),
+        ctx.player_registry.clone(),
+        ctx.channels.wake_tx.clone(),
+    );
+
+    if !config.world.disable_weather {
+        tasks::spawn_weather_task(ctx.channels.weather_tx.clone());
+    }
+
+    tasks::spawn_beacon_task(
+        ctx.world.clone(),
+        ctx.tile_entities.clone(),
+        ctx.player_registry.clone(),
+        ctx.channels.clone(),
+    );
+
     tasks::spawn_brewing_task(ctx.tile_entities.clone(), ctx.channels.clone());
     tasks::spawn_furnace_task(
         ctx.tile_entities.clone(),
@@ -194,29 +225,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ctx.tile_entities.clone(),
             config.world.auto_save_interval,
         );
-    }
-
-    tasks::spawn_console_task(ctx.dispatcher.clone(), ctx.channels.chat_tx.clone());
-    tasks::spawn_shutdown_task(
-        ctx.channels.shutdown_tx.clone(),
-        ctx.channels.stop_tx.clone(),
-        ctx.channels.chat_tx.clone(),
-        Duration::from_secs(config.updater.restart_grace_seconds),
-        coral::updater::plan_restart(&config.updater.restart_command),
-        ctx.player_registry.clone(),
-        ctx.world.clone(),
-        ctx.world_dir.to_path_buf(),
-        ctx.tile_entities.clone(),
-    );
-    tasks::spawn_tick_task(ctx.channels.tick_tx.clone(), ctx.player_registry.clone());
-    tasks::spawn_world_time_task(
-        ctx.channels.time_tx.clone(),
-        ctx.player_registry.clone(),
-        ctx.channels.wake_tx.clone(),
-    );
-
-    if !config.world.disable_weather {
-        tasks::spawn_weather_task(ctx.channels.weather_tx.clone());
     }
 
     tasks::spawn_item_physics_task(

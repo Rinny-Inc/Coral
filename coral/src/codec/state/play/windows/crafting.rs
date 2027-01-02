@@ -1,8 +1,6 @@
 use coral_protocol::packets::play::{
     chat::builder::ChatBuilder,
-    inventory::{
-        ClickWindow, Inventory, ItemStack, OpenWindow, SetSlot, Slot, WindowItems, WindowType,
-    },
+    inventory::{ClickWindow, Inventory, ItemStack, OpenWindow, Slot, WindowItems, WindowType},
 };
 use coral_server::{
     crafting::{CraftingGrid, OutputClick, RecipeRegistry, craft_once},
@@ -16,6 +14,7 @@ use crate::codec::{
     state::play::{
         drag::{Drag, DragPhase, drag_paint, plan_drag},
         open_slots::OpenSlots,
+        windows::slots,
     },
 };
 
@@ -379,10 +378,6 @@ fn quick_move_within_inventory(inventory: &mut Inventory, index: usize) {
     inventory.slots[index] = Some(moving);
 }
 
-fn slot_tuple(stack: Option<&ItemStack>) -> Slot {
-    Slot::from(stack)
-}
-
 /// Resend the whole window result slot included
 pub async fn send_crafting_window(
     framed: &mut Framed<TcpStream, Codec>,
@@ -394,31 +389,31 @@ pub async fn send_crafting_window(
         return;
     };
     let result = recipes.result_for(grid);
-    let mut slots = vec![slot_tuple(result.as_ref())];
+    let mut slots = vec![Slot::from(result.as_ref())];
 
     for cell in 0..layout.grid_cells() {
-        slots.push(slot_tuple(grid.get(cell)));
+        slots.push(Slot::from(grid.get(cell)));
     }
 
     match layout {
         CraftLayout::Player => {
             // Armour then main then hotbar
             for internal in Inventory::ARMOR_SLOTS {
-                slots.push(slot_tuple(state.inventory.slots[internal].as_ref()));
+                slots.push(Slot::from(state.inventory.slots[internal].as_ref()));
             }
             for internal in state.inventory.slots.iter().take(36).skip(9) {
-                slots.push(slot_tuple(internal.as_ref()));
+                slots.push(Slot::from(internal.as_ref()));
             }
             for internal in state.inventory.slots.iter().take(9) {
-                slots.push(slot_tuple(internal.as_ref()));
+                slots.push(Slot::from(internal.as_ref()));
             }
         }
         CraftLayout::Bench => {
             for internal in state.inventory.slots.iter().take(36).skip(9) {
-                slots.push(slot_tuple(internal.as_ref()));
+                slots.push(Slot::from(internal.as_ref()));
             }
             for internal in state.inventory.slots.iter().take(9) {
-                slots.push(slot_tuple(internal.as_ref()));
+                slots.push(Slot::from(internal.as_ref()));
             }
         }
     }
@@ -433,20 +428,7 @@ pub async fn send_crafting_window(
     };
 
     send_packet(framed, WindowItems { window_id, slots }).await;
-
-    let cursor = state.cursor_item.as_ref();
-    send_packet(
-        framed,
-        SetSlot {
-            window_id: -1,
-            slot: -1,
-            item_id: cursor.map(|s| s.item_id).unwrap_or(-1),
-            count: cursor.map(|s| s.count).unwrap_or(0),
-            metadata: cursor.map(|s| s.metadata).unwrap_or(0),
-            nbt: None,
-        },
-    )
-    .await
+    slots::send_cursor(framed, state.cursor_item.as_ref()).await;
 }
 
 pub async fn open_crafting_window(

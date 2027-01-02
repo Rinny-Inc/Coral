@@ -10,7 +10,7 @@ use coral_protocol::packets::{
         chat::builder::{ChatBuilder, ChatColor},
         entity::MetadataValue,
         game::{ChangeGameState, SetExperience, UpdateHealth},
-        inventory::{Inventory, ItemStack, SetSlot, Slot, WindowItems, WindowType},
+        inventory::{Inventory, ItemStack, Slot, WindowItems, WindowType},
         join_game::JoinGame,
         movement::PlayerPositionAndLook,
         player_list::{PlayerListItem17, PlayerListItemAdd},
@@ -327,18 +327,7 @@ impl PlayerState {
             },
         )
         .await;
-        send_packet(
-            framed,
-            SetSlot {
-                window_id: -1,
-                slot: -1,
-                item_id: self.cursor_item.as_ref().map_or(-1, |s| s.item_id),
-                count: self.cursor_item.as_ref().map_or(0, |s| s.count),
-                metadata: self.cursor_item.as_ref().map_or(0, |s| s.metadata),
-                nbt: None,
-            },
-        )
-        .await;
+        play::windows::slots::send_cursor(framed, self.cursor_item.as_ref()).await;
     }
 
     async fn is_head_in_water(&self, world: &Arc<World>) -> bool {
@@ -492,19 +481,12 @@ impl PlayerState {
 
     pub async fn send_hotbar_slot_packet(&self, framed: &mut Framed<TcpStream, Codec>) {
         let hotbar_slot = self.held_slot as usize;
-        let packet_slot = (36 + hotbar_slot) as i16;
-        let remaining = self.inventory.slots[hotbar_slot].as_ref();
 
-        send_packet(
+        play::windows::slots::send_slot_ref(
             framed,
-            SetSlot {
-                window_id: 0,
-                slot: packet_slot,
-                item_id: remaining.map(|s| s.item_id).unwrap_or(-1),
-                count: remaining.map(|s| s.count).unwrap_or(0),
-                metadata: remaining.map(|s| s.metadata).unwrap_or(0),
-                nbt: None,
-            },
+            0,
+            Inventory::internal_to_packet(hotbar_slot),
+            self.inventory.slots[hotbar_slot].as_ref(),
         )
         .await;
     }

@@ -4,7 +4,7 @@ use coral::Channels;
 use coral_protocol::packets::play::{
     block::PlayerBlockPlacement,
     entity::{TileEntity, block_entity_action},
-    inventory::{Inventory, SetSlot},
+    inventory::Inventory,
 };
 use coral_server::{
     decorations::{
@@ -21,22 +21,15 @@ use coral_world::{blocks::Block, world::World};
 use tokio::{net::TcpStream, sync::RwLock};
 use tokio_util::codec::Framed;
 
-use crate::codec::{Codec, send_packet, state::PlayerState};
+use crate::codec::{Codec, state::PlayerState};
 
 /// Show the player what a slot holds now
 async fn resend_slot(framed: &mut Framed<TcpStream, Codec>, state: &PlayerState, internal: usize) {
-    let packet_slot = Inventory::internal_to_packet(internal);
-    let item = state.inventory.slots.get(internal).and_then(|s| s.as_ref());
-    send_packet(
+    super::windows::slots::send_slot_ref(
         framed,
-        SetSlot {
-            window_id: 0,
-            slot: packet_slot,
-            item_id: item.map(|s| s.item_id).unwrap_or(-1),
-            count: item.map(|s| s.count).unwrap_or(0),
-            metadata: item.map(|s| s.metadata).unwrap_or(0),
-            nbt: item.and_then(|s| s.nbt.clone()),
-        },
+        0,
+        Inventory::internal_to_packet(internal),
+        state.inventory.slots.get(internal).and_then(|s| s.as_ref()),
     )
     .await;
 }

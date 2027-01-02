@@ -4,7 +4,7 @@ use coral_protocol::packets::play::{
     chat::builder::ChatBuilder,
     game::SetExperience,
     inventory::{
-        ClickWindow, ItemStack, OpenWindow, SetSlot, Slot, WindowItems, WindowProperty, WindowType,
+        ClickWindow, ItemStack, OpenWindow, Slot, WindowItems, WindowProperty, WindowType,
     },
 };
 use coral_server::{
@@ -83,6 +83,7 @@ pub async fn open_anvil_window(
 
     state.open_window = Some(WindowType::Anvil { window_id });
     state.open_slots = OpenSlots::Anvil(Anvil::default());
+    send_window_items(framed, state).await;
     refresh(framed, state, items).await;
     true
 }
@@ -227,27 +228,8 @@ async fn take_output(
     let right = state.open_slots.anvil().and_then(|a| a.right.clone());
     slots::send_slot(framed, window_id, SLOT_RIGHT, right).await;
     slots::send_slot(framed, window_id, SLOT_OUTPUT, None).await;
-    send_cursor(framed, state).await;
+    slots::send_cursor(framed, state.cursor_item.as_ref()).await;
     refresh(framed, state, items).await;
-}
-
-pub async fn send_cursor(framed: &mut Framed<TcpStream, Codec>, state: &PlayerState) {
-    let item = state.cursor_item.clone();
-    let (item_id, count, metadata, nbt) = item
-        .map(|s| (s.item_id, s.count, s.metadata, s.nbt))
-        .unwrap_or((-1, 0, 0, None));
-    send_packet(
-        framed,
-        SetSlot {
-            window_id: -1,
-            slot: -1,
-            item_id,
-            count,
-            metadata,
-            nbt,
-        },
-    )
-    .await;
 }
 
 pub async fn send_window_items(framed: &mut Framed<TcpStream, Codec>, state: &PlayerState) {
@@ -257,14 +239,8 @@ pub async fn send_window_items(framed: &mut Framed<TcpStream, Codec>, state: &Pl
     let anvil = state.open_slots.anvil();
 
     let mut slots = vec![
-        anvil
-            .and_then(|a| a.left.as_ref())
-            .map(Slot::from)
-            .unwrap_or(Slot::EMPTY),
-        anvil
-            .and_then(|a| a.right.as_ref())
-            .map(Slot::from)
-            .unwrap_or(Slot::EMPTY),
+        Slot::from(anvil.and_then(|a| a.left.as_ref())),
+        Slot::from(anvil.and_then(|a| a.right.as_ref())),
         Slot::EMPTY,
     ];
     slots.extend(slots::inventory_slots(&state.inventory, SLOT_COUNT as i16));

@@ -170,6 +170,25 @@ pub fn tile_entity_to_nbt(x: i32, y: i32, z: i32, tile: &TileEntity) -> Option<N
                 NbtTag::String(format!(r#"{{"text":"{}"}}"#, escape_json(&lines[3]))),
             ),
         ])),
+        TileEntity::Beacon {
+            levels,
+            primary,
+            secondary,
+            payment,
+            ..
+        } => Some(NbtTag::Compound(vec![
+            ("id".to_string(), NbtTag::String("Beacon".to_string())),
+            ("x".to_string(), NbtTag::Int(x)),
+            ("y".to_string(), NbtTag::Int(y)),
+            ("z".to_string(), NbtTag::Int(z)),
+            ("Levels".to_string(), NbtTag::Int(*levels as i32)),
+            ("Primary".to_string(), NbtTag::Int(*primary as i32)),
+            ("Secondary".to_string(), NbtTag::Int(*secondary as i32)),
+            (
+                "Items".to_string(),
+                NbtTag::List(10, write_items(std::slice::from_ref(payment))),
+            ),
+        ])),
         TileEntity::FlowerPot { item_id, metadata } => Some(NbtTag::Compound(vec![
             ("id".to_string(), NbtTag::String("FlowerPot".to_string())),
             ("x".to_string(), NbtTag::Int(x)),
@@ -343,6 +362,29 @@ pub fn parse_tile_entity(raw: &RawTileEntity) -> Option<TileEntity> {
                 ],
             })
         }
+        "Beacon" => Some(TileEntity::Beacon {
+            levels: raw
+                .compound
+                .get("Levels")
+                .and_then(|t| t.as_i32())
+                .unwrap_or(0)
+                .clamp(0, 4) as u8,
+            primary: raw
+                .compound
+                .get("Primary")
+                .and_then(|t| t.as_i32())
+                .unwrap_or(0) as u8,
+            secondary: raw
+                .compound
+                .get("Secondary")
+                .and_then(|t| t.as_i32())
+                .unwrap_or(0) as u8,
+            payment: read_items(raw.compound.get("Items").and_then(|t| t.as_list()), 1)
+                .into_iter()
+                .next()
+                .flatten(),
+            viewers: 0,
+        }),
         "FlowerPot" => Some(TileEntity::FlowerPot {
             item_id: raw
                 .compound
